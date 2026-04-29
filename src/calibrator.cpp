@@ -2,6 +2,8 @@
 #include <pcl/filters/extract_indices.h>
 #include <pcl/filters/passthrough.h>
 #include <pcl/common/transforms.h>
+#include <pcl/search/kdtree.h>
+#include <boost/make_shared.hpp>
 
 Calibrator::Calibrator(const CalibrationConfig& config) : config_(config) {
     R_ = cv::Mat::eye(3, 3, CV_64F);

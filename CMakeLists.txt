@@ -10,6 +10,7 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
+find_package(pcl_conversions REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common io filters segmentation)
 find_package(Ceres REQUIRED)
@@ -29,6 +30,7 @@ target_link_libraries(calibration_node
   ${rclcpp_TARGETS}
   ${sensor_msgs_TARGETS}
   ${cv_bridge_TARGETS}
+  pcl_conversions::pcl_conversions
   ${OpenCV_LIBRARIES}
   ${PCL_LIBRARIES}
   ${CERES_LIBRARIES}
