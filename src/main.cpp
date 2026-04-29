@@ -8,28 +8,45 @@
 class CalibrationNode : public rclcpp::Node {
 public:
     CalibrationNode() : Node("lidar_camera_calibration_node") {
-        // Parameters
+        CalibrationConfig config;
+
+        // Checkerboard Parameters
         this->declare_parameter("board_width", 9);
         this->declare_parameter("board_height", 6);
-        
-        cv::Size board_size(this->get_parameter("board_width").as_int(), 
-                            this->get_parameter("board_height").as_int());
+        this->declare_parameter("square_size", 0.05);
+        config.board_width = this->get_parameter("board_width").as_int();
+        config.board_height = this->get_parameter("board_height").as_int();
+        config.square_size = this->get_parameter("square_size").as_double();
 
-        // Hardcoded intrinsics for ZED2i (example - should be loaded from yaml)
-        cv::Mat K = (cv::Mat_<double>(3,3) << 525.0, 0, 640.0, 0, 525.0, 360.0, 0, 0, 1);
-        
-        calibrator_ = std::make_unique<Calibrator>(K, board_size);
+        // LiDAR Preprocessing Parameters
+        this->declare_parameter("cluster_tolerance", 0.05);
+        this->declare_parameter("min_cluster_size", 100);
+        this->declare_parameter("max_cluster_size", 10000);
+        config.cluster_tolerance = this->get_parameter("cluster_tolerance").as_double();
+        config.min_cluster_size = this->get_parameter("min_cluster_size").as_int();
+        config.max_cluster_size = this->get_parameter("max_cluster_size").as_int();
 
-        // Subscriptions
+        // Intrinsic Parameters (Loading as flat vectors from YAML)
+        this->declare_parameter("camera_matrix", std::vector<double>{525.0, 0.0, 640.0, 0.0, 525.0, 360.0, 0.0, 0.0, 1.0});
+        this->declare_parameter("distortion_coefficients", std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0});
+        
+        auto k_vec = this->get_parameter("camera_matrix").as_double_array();
+        auto d_vec = this->get_parameter("distortion_coefficients").as_double_array();
+        
+        config.K = cv::Mat(3, 3, CV_64F, k_vec.data()).clone();
+        config.D = cv::Mat(1, d_vec.size(), CV_64F, d_vec.data()).clone();
+
+        calibrator_ = std::make_unique<Calibrator>(config);
+
         img_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
-            "/zed/zed_node/left/image_rect_color", 10, 
+            "/zed/zed_node/rgb/color/rect/image", 10, 
             std::bind(&CalibrationNode::imageCallback, this, std::placeholders::_1));
             
         pc_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-            "/hesai/pandar", 10, 
+            "/lidar_points", 10, 
             std::bind(&CalibrationNode::cloudCallback, this, std::placeholders::_1));
 
-        RCLCPP_INFO(this->get_logger(), "Calibration Node Initialized.");
+        RCLCPP_INFO(this->get_logger(), "Calibration Node Initialized with YAML parameters.");
     }
 
 private:

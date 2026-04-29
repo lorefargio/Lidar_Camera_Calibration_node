@@ -8,41 +8,41 @@
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 #include <pcl/segmentation/sac_segmentation.h>
+#include <pcl/segmentation/extract_clusters.h>
+#include <pcl/common/common.h>
+#include <pcl/common/pca.h>
 #include <ceres/ceres.h>
 
-struct ReprojectionError {
-    ReprojectionError(double u, double v, double x, double y, double z, const cv::Mat& K)
-        : u_(u), v_(v), x_(x), y_(y), z_(z), K_(K) {}
+struct CalibrationConfig {
+    // Checkerboard
+    int board_width;
+    int board_height;
+    double square_size; // in meters
 
-    template <typename T>
-    bool operator()(const T* const camera_rotation, const T* const camera_translation, T* residuals) const {
-        // Implementation of the reprojection error for Ceres optimization
-        // Rotation: Angle-axis or Quaternion
-        // Translation: 3D vector
-        return true; 
-    }
+    // LiDAR Preprocessing
+    double cluster_tolerance;
+    int min_cluster_size;
+    int max_cluster_size;
 
-    double u_, v_, x_, y_, z_;
-    cv::Mat K_;
+    // Intrinsics
+    cv::Mat K;
+    cv::Mat D;
 };
 
 class Calibrator {
 public:
-    Calibrator(const cv::Mat& camera_intrinsics, const cv::Size& board_size);
+    Calibrator(const CalibrationConfig& config);
     
-    // Process image to find checkerboard corners
     bool extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners);
-    
-    // Process point cloud to find checkerboard plane and corners
     bool extractLidarCorners(const pcl::PointCloud<pcl::PointXYZ>::Ptr cloud, std::vector<pcl::PointXYZ>& corners);
     
-    // Solve for extrinsic parameters (R, t)
     void solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_image_points,
                         const std::vector<std::vector<pcl::PointXYZ>>& all_lidar_points);
+                        
+    void projectPoints(const pcl::PointCloud<pcl::PointXYZ>::Ptr cloud, cv::Mat& image);
 
 private:
-    cv::Mat K_;
-    cv::Size board_size_;
+    CalibrationConfig config_;
     cv::Mat R_, t_;
 };
 
