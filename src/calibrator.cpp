@@ -14,29 +14,49 @@ Calibrator::Calibrator(const CalibrationConfig& config) : config_(config) {
 bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners) {
     cv::Size board_size(config_.board_width, config_.board_height);
     
-    // 1. Convert to grayscale
     cv::Mat gray;
-    if (image.channels() == 3) {
-        cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
-    } else {
-        gray = image.clone();
+    if (image.channels() == 3) cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
+    else gray = image.clone();
+
+    // 1. Sharpening Filter (Helpful for small corners in high-res images)
+    cv::Mat sharp;
+    cv::GaussianBlur(gray, sharp, cv::Size(0, 0), 3);
+    cv::addWeighted(gray, 1.6, sharp, -0.6, 0, sharp);
+
+    // Strategy 1: Modern SB Detector + Sharpening
+    bool found = cv::findChessboardCornersSB(sharp, board_size, corners, 
+        cv::CALIB_CB_ACCURACY | cv::CALIB_CB_EXHAUSTIVE);
+
+    // Strategy 2: Upscale + SB
+    if (!found) {
+        cv::Mat upscaled;
+        cv::resize(sharp, upscaled, cv::Size(), 2.0, 2.0, cv::INTER_CUBIC);
+        std::vector<cv::Point2f> up_corners;
+        found = cv::findChessboardCornersSB(upscaled, board_size, up_corners, cv::CALIB_CB_ACCURACY);
+        if (found) {
+            corners.clear();
+            for (auto& p : up_corners) corners.push_back(cv::Point2f(p.x / 2.0f, p.y / 2.0f));
+        }
     }
 
-    // 2. Try detection on raw gray image
-    bool found = cv::findChessboardCornersSB(gray, board_size, corners, cv::CALIB_CB_ACCURACY | cv::CALIB_CB_EXHAUSTIVE);
-
-    // 3. Fallback: Try with Contrast Limited Adaptive Histogram Equalization (CLAHE)
+    // Strategy 3: Relaxed Classic Detector (No FILTER_QUADS for curvature tolerance)
     if (!found) {
-        cv::Mat equalized;
-        cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(2.0, cv::Size(8, 8));
-        clahe->apply(gray, equalized);
-        found = cv::findChessboardCornersSB(equalized, board_size, corners, cv::CALIB_CB_ACCURACY | cv::CALIB_CB_EXHAUSTIVE);
+        found = cv::findChessboardCorners(gray, board_size, corners, 
+            cv::CALIB_CB_ADAPTIVE_THRESH | cv::CALIB_CB_NORMALIZE_IMAGE); 
+        if (found) {
+            cv::cornerSubPix(gray, corners, cv::Size(11, 11), cv::Size(-1, -1),
+                cv::TermCriteria(cv::TermCriteria::EPS + cv::TermCriteria::COUNT, 30, 0.1));
+        }
     }
 
     if (!found) {
-        std::cout << "[DEBUG] Camera: Checkerboard not found. Try capturing from 1-1.5m and ensure a white border exists around the grid." << std::endl;
+        // SAVE DEBUG IMAGE
+        cv::Mat debug_img = image.clone();
+        cv::putText(debug_img, "DETECTION FAILED", (50, 50), cv2::FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2);
+        cv::imwrite("debug_failed_camera.png", debug_img);
+        std::cout << "[DEBUG] Camera: FAILED. Saved 'debug_failed_camera.png' for inspection." << std::endl;
     } else {
-        std::cout << "[DEBUG] Camera: Found " << corners.size() << " corners." << std::endl;
+        std::cout << "[DEBUG] Camera: SUCCESS! Found " << corners.size() << " corners." << std::endl;
     }
     
     return found;
@@ -63,7 +83,7 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
     seg.setOptimizeCoefficients(true);
     seg.setModelType(pcl::SACMODEL_PLANE);
     seg.setMethodType(pcl::SAC_RANSAC);
-    seg.setDistanceThreshold(0.05); // Increased slightly for robustness
+    seg.setDistanceThreshold(0.08); // Increased for non-planar board tolerance
     seg.setInputCloud(filtered_cloud);
     seg.segment(*inliers, *coefficients);
 
