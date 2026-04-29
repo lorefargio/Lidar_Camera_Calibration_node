@@ -147,6 +147,43 @@ void Calibrator::projectPoints(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud,
     }
 }
 
+CalibrationMetrics Calibrator::computeMetrics(const std::vector<std::vector<cv::Point2f>>& image_points,
+                                            const std::vector<std::vector<pcl::PointXYZ>>& lidar_points) {
+    CalibrationMetrics metrics = {0.0, 0.0, 0};
+    double total_sq_error = 0.0;
+    int total_points = 0;
+
+    for (size_t f = 0; f < image_points.size(); ++f) {
+        if (image_points[f].size() != lidar_points[f].size()) continue;
+
+        for (size_t i = 0; i < image_points[f].size(); ++i) {
+            const auto& pt_l = lidar_points[f][i];
+            const auto& pt_img = image_points[f][i];
+
+            cv::Mat P_l = (cv::Mat_<double>(3, 1) << pt_l.x, pt_l.y, pt_l.z);
+            cv::Mat P_c = R_ * P_l + t_;
+
+            double z = P_c.at<double>(2);
+            if (z <= 0) continue;
+
+            double u = config_.K.at<double>(0, 0) * P_c.at<double>(0) / z + config_.K.at<double>(0, 2);
+            double v = config_.K.at<double>(1, 1) * P_c.at<double>(1) / z + config_.K.at<double>(1, 2);
+
+            double err_sq = std::pow(u - pt_img.x, 2) + std::pow(v - pt_img.y, 2);
+            total_sq_error += err_sq;
+            metrics.max_error_pixels = std::max(metrics.max_error_pixels, std::sqrt(err_sq));
+            total_points++;
+        }
+        metrics.successful_frames++;
+    }
+
+    if (total_points > 0) {
+        metrics.rmse_pixels = std::sqrt(total_sq_error / total_points);
+    }
+
+    return metrics;
+}
+
 void Calibrator::saveResults(const std::string& path) {
     cv::FileStorage fs(path, cv::FileStorage::WRITE);
     fs << "R" << R_ << "t" << t_;
