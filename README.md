@@ -9,29 +9,21 @@ For a deep dive into the methodology and theory, please refer to the documentati
 
 ---
 
-## 2. Data Collection (Rosbag Recording)
+## 2. Data Collection (Snapshot Method - Recommended)
 
-To achieve high-quality calibration, the recording process must be precise.
+Instead of recording a long rosbag, use the **Snapshot Tool** to capture perfectly synchronized pairs of data only when the board is static.
 
-### Prerequisites
-*   A large checkerboard (min 10x7 squares, known square size).
-*   Sensors must be rigidly mounted on the vehicle.
-*   Good lighting conditions.
+### Running the Tool
+1.  Launch your LiDAR and ZED2i nodes.
+2.  Run the tool:
+    ```bash
+    python3 src/Lidar_Camera_Calibration_node/scripts/snapshot_tool.py
+    ```
+3.  **To Save:** Press `SPACE` in the image window.
+4.  **Result:** Images and PointClouds will be saved in a timestamped folder (e.g., `calibration_data_20260429/`).
 
-### Recording Procedure
-1.  **Stationary Setup:** Keep the car completely stationary on a flat surface.
-2.  **Board Movement:** Move the checkerboard to at least **15 different positions**.
-    *   Include various distances (2m, 4m, 6m).
-    *   Include various angles (tilted left, right, up, down).
-    *   Ensure the board covers different parts of the image (center, corners).
-3.  **Static Poses:** Hold the board still for 2-3 seconds at each position to allow for sharp data capture.
-
-### Recording Command (ROS2 Humble)
-```bash
-ros2 bag record /lidar_points /zed/zed_node/rgb/color/rect/image /zed/zed_node/rgb/color/rect/camera_info /tf /tf_static
-```
-
----
+## 3. Data Collection (Rosbag Method)
+...
 
 ## 3. Calibration Procedure
 
@@ -77,5 +69,3 @@ rviz2 -d src/Lidar_Camera_Calibration_node/rviz/calibration.rviz
 *   **Optimization:** Employs **Ceres Solver** for non-linear minimization of reprojection errors.
 *   **Compute:** Optimized for **NVIDIA T1000** architecture.
 
-## 6. Paper Reference
-When citing this work for your Formula Student paper, please refer to the **"Intensity-Enhanced Hybrid Calibration"** methodology implemented in this repository.

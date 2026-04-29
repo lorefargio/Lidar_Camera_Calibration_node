@@ -42,6 +42,8 @@ install(TARGETS
 install(DIRECTORY
   config
   rviz
+  launch
+  scripts
   DESTINATION share/${PROJECT_NAME}
 )
 
