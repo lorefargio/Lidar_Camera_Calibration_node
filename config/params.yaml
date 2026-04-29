@@ -1,9 +1,9 @@
 lidar_camera_calibration_node:
   ros__parameters:
     # Checkerboard settings
-    board_width: 9
-    board_height: 6
-    square_size: 0.05
+    board_width: 10
+    board_height: 7
+    square_size: 0.025
 
     # LiDAR Preprocessing (Clustering)
     cluster_tolerance: 0.05

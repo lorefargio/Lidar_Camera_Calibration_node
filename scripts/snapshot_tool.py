@@ -6,14 +6,13 @@ import cv2
 from cv_bridge import CvBridge
 import os
 import time
-import struct
 
 class SnapshotTool(Node):
     def __init__(self):
         super().__init__('snapshot_tool')
         self.bridge = CvBridge()
+        self.running = True  # Flag per gestire l'uscita
         
-        # Topic names (aligned with ZED2i and Hesai setup)
         self.declare_parameter('image_topic', '/zed/zed_node/rgb/color/rect/image')
         self.declare_parameter('lidar_topic', '/lidar_points')
         
@@ -26,45 +25,61 @@ class SnapshotTool(Node):
         os.makedirs(self.save_path, exist_ok=True)
         
         self.count = 0
+        self.window_name = "Calibration Capture"
+        cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL) # Crea la finestra esplicitamente
+
         print(f"\n[SNAPSHOT TOOL] Storage created: {self.save_path}")
-        print(">> Press SPACE in the window to capture a sensor pair.")
-        print(">> Press ESC to finish.\n")
+        print(">> SPAZIO: Cattura snapshot")
+        print(">> ESC: Esci in modo sicuro\n")
 
     def img_cb(self, msg):
+        if not self.running:
+            return
+
         self.last_img = msg
-        cv_img = self.bridge.imgmsg_to_cv2(msg, "bgr8")
+        try:
+            cv_img = self.bridge.imgmsg_to_cv2(msg, "bgr8")
+        except Exception as e:
+            self.get_logger().error(f"Errore cv_bridge: {e}")
+            return
         
-        # User Interface Overlay
+        # Overlay UI
         display = cv_img.copy()
         cv2.putText(display, f"Captured: {self.count}", (30, 40), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-        cv2.putText(display, "SPACE: Capture Snapshot", (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-        cv2.imshow("Calibration Capture", display)
+        cv2.imshow(self.window_name, display)
         
-        key = cv2.waitKey(1)
-        if key == 32: self.save_data()
-        elif key == 27: rclpy.shutdown()
+        # Gestione tasti
+        key = cv2.waitKey(1) & 0xFF
+        if key == 32: # SPACE
+            self.save_data()
+        elif key == 27: # ESC
+            self.shutdown_script()
+
+        # Controllo se l'utente ha premuto la "X" della finestra
+        if cv2.getWindowProperty(self.window_name, cv2.WND_PROP_VISIBLE) < 1:
+            self.shutdown_script()
 
     def pc_cb(self, msg):
-        self.last_pc = msg
+        if self.running:
+            self.last_pc = msg
 
     def save_data(self):
         if self.last_img is None or self.last_pc is None:
-            print("Warning: Missing sensor data (check if topics are publishing)")
+            print("Avviso: Dati mancanti! Controlla i topic LiDAR e Camera.")
             return
 
-        # 1. Save Image
         img_name = f"snapshot_{self.count:02d}.png"
-        cv2.imwrite(os.path.join(self.save_path, img_name), self.bridge.imgmsg_to_cv2(self.last_img, "bgr8"))
-
-        # 2. Save PointCloud as simple PCD (Binary format for speed)
         pcd_name = f"snapshot_{self.count:02d}.pcd"
+        
+        # Salva Immagine
+        cv2.imwrite(os.path.join(self.save_path, img_name), self.bridge.imgmsg_to_cv2(self.last_img, "bgr8"))
+        # Salva PCD
         self.write_pcd(os.path.join(self.save_path, pcd_name), self.last_pc)
 
-        print(f"[*] Snapshot {self.count} saved: {img_name} & {pcd_name}")
+        print(f"[*] Snapshot {self.count} salvato!")
         self.count += 1
 
     def write_pcd(self, path, msg):
-        """Minimal PCD writer for PointXYZI"""
         header = f"""# .PCD v0.7 - Point Cloud Data
 VERSION 0.7
 FIELDS x y z intensity
@@ -81,14 +96,26 @@ DATA binary
             f.write(header.encode('ascii'))
             f.write(msg.data)
 
+    def shutdown_script(self):
+        if self.running:
+            print("\n[INFO] Chiusura in corso...")
+            self.running = False
+            cv2.destroyAllWindows()
+            # Non chiamiamo rclpy.shutdown() qui per evitare conflitti con il loop principale
+
 def main():
     rclpy.init()
     node = SnapshotTool()
     try:
-        rclpy.spin(node)
-    except SystemExit:
-        pass
-    cv2.destroyAllWindows()
+        while rclpy.ok() and node.running:
+            rclpy.spin_once(node, timeout_sec=0.1)
+    except KeyboardInterrupt:
+        print("\n[INFO] Interrotto da tastiera (Ctrl+C)")
+    finally:
+        cv2.destroyAllWindows()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()
