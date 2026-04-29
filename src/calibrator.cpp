@@ -3,7 +3,7 @@
 #include <pcl/filters/passthrough.h>
 #include <pcl/common/transforms.h>
 #include <pcl/search/kdtree.h>
-#include <boost/make_shared.hpp>
+#include <memory>
 
 Calibrator::Calibrator(const CalibrationConfig& config) : config_(config) {
     R_ = cv::Mat::eye(3, 3, CV_64F);
@@ -53,7 +53,7 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
     ec.setClusterTolerance(config_.cluster_tolerance);
     ec.setMinClusterSize(config_.min_cluster_size);
     ec.setMaxClusterSize(config_.max_cluster_size);
-    ec.setSearchMethod(boost::make_shared<pcl::search::KdTree<pcl::PointXYZI>>());
+    ec.setSearchMethod(std::make_shared<pcl::search::KdTree<pcl::PointXYZI>>());
     ec.setInputCloud(plane_cloud);
     ec.extract(cluster_indices);
 
