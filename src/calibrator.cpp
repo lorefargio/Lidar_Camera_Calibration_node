@@ -13,10 +13,32 @@ Calibrator::Calibrator(const CalibrationConfig& config) : config_(config) {
 
 bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners) {
     cv::Size board_size(config_.board_width, config_.board_height);
-    bool found = cv::findChessboardCornersSB(image, board_size, corners, cv::CALIB_CB_ACCURACY);
-    if (!found) {
-        std::cout << "[DEBUG] Camera: Checkerboard not found in image. Check board_width/height and lighting." << std::endl;
+    
+    // 1. Convert to grayscale
+    cv::Mat gray;
+    if (image.channels() == 3) {
+        cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
+    } else {
+        gray = image.clone();
     }
+
+    // 2. Try detection on raw gray image
+    bool found = cv::findChessboardCornersSB(gray, board_size, corners, cv::CALIB_CB_ACCURACY | cv::CALIB_CB_EXHAUSTIVE);
+
+    // 3. Fallback: Try with Contrast Limited Adaptive Histogram Equalization (CLAHE)
+    if (!found) {
+        cv::Mat equalized;
+        cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(2.0, cv::Size(8, 8));
+        clahe->apply(gray, equalized);
+        found = cv::findChessboardCornersSB(equalized, board_size, corners, cv::CALIB_CB_ACCURACY | cv::CALIB_CB_EXHAUSTIVE);
+    }
+
+    if (!found) {
+        std::cout << "[DEBUG] Camera: Checkerboard not found. Try capturing from 1-1.5m and ensure a white border exists around the grid." << std::endl;
+    } else {
+        std::cout << "[DEBUG] Camera: Found " << corners.size() << " corners." << std::endl;
+    }
+    
     return found;
 }
 
