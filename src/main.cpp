@@ -4,34 +4,52 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <cv_bridge/cv_bridge.h>
 #include <pcl_conversions/pcl_conversions.h>
+#include <pcl/io/pcd_io.h>
+#include <filesystem>
 #include "calibrator.hpp"
+
+namespace fs = std::filesystem;
 
 class CalibrationNode : public rclcpp::Node {
 public:
     CalibrationNode() : Node("lidar_camera_calibration_node") {
         CalibrationConfig config;
+        
+        // Declare and Load Parameters
         this->declare_parameter("board_width", 9);
         this->declare_parameter("board_height", 6);
         this->declare_parameter("intensity_threshold", 50.0);
-        
+        this->declare_parameter("snapshot_dir", ""); // Path to snapshots
+
         config.board_width = this->get_parameter("board_width").as_int();
         config.board_height = this->get_parameter("board_height").as_int();
         config.intensity_threshold = this->get_parameter("intensity_threshold").as_double();
         config.cluster_tolerance = 0.05;
         config.min_cluster_size = 100;
         config.max_cluster_size = 10000;
-        config.K = cv::Mat::eye(3, 3, CV_64F);
+        config.K = cv::Mat::eye(3, 3, CV_64F); // Will be updated by camera_info
         config.D = cv::Mat::zeros(1, 5, CV_64F);
 
         calibrator_ = std::make_unique<Calibrator>(config);
 
+        std::string snapshot_path = this->get_parameter("snapshot_dir").as_string();
+        if (!snapshot_path.empty()) {
+            runOfflineCalibration(snapshot_path);
+        } else {
+            RCLCPP_INFO(this->get_logger(), "Live Mode: Listening to /lidar_points and /zed/...");
+            setupSubscriptions();
+        }
+    }
+
+private:
+    void setupSubscriptions() {
         img_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
             "/zed/zed_node/rgb/color/rect/image", 10, 
-            std::bind(&CalibrationNode::imageCallback, this, std::placeholders::_1));
+            [this](const sensor_msgs::msg::Image::SharedPtr msg) { last_image_ = cv_bridge::toCvCopy(msg, "bgr8")->image; });
             
         pc_sub_ = this->create_subscription<sensor_msgs::msg::PointCloud2>(
             "/lidar_points", 10, 
-            std::bind(&CalibrationNode::cloudCallback, this, std::placeholders::_1));
+            [this](const sensor_msgs::msg::PointCloud2::SharedPtr msg) { pcl::fromROSMsg(*msg, *last_cloud_); });
 
         info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
             "/zed/zed_node/rgb/color/rect/camera_info", 10,
@@ -39,51 +57,51 @@ public:
                 cv::Mat K = cv::Mat(3, 3, CV_64F, (void*)msg->k.data()).clone();
                 calibrator_->updateIntrinsics(K);
             });
-
-        RCLCPP_INFO(this->get_logger(), "Calibration Node Ready. Press 's' to capture frame, 'c' to calibrate.");
     }
 
-private:
-    void imageCallback(const sensor_msgs::msg::Image::SharedPtr msg) {
-        last_image_ = cv_bridge::toCvCopy(msg, "bgr8")->image;
-        cv::imshow("Live Feed", last_image_);
-        char key = cv::waitKey(1);
-        if (key == 's') captureFrame();
-        if (key == 'c') runCalibration();
-    }
+    void runOfflineCalibration(const std::string& dir) {
+        RCLCPP_INFO(this->get_logger(), "Starting Batch Calibration from: %s", dir.c_str());
+        
+        std::vector<std::vector<cv::Point2f>> all_img_pts;
+        std::vector<std::vector<pcl::PointXYZ>> all_pc_pts;
 
-    void cloudCallback(const sensor_msgs::msg::PointCloud2::SharedPtr msg) {
-        pcl::fromROSMsg(*msg, *last_cloud_);
-    }
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (entry.path().extension() == ".png") {
+                std::string base_name = entry.path().stem().string();
+                std::string pcd_path = entry.path().parent_path().string() + "/" + base_name + ".pcd";
+                
+                if (fs::exists(pcd_path)) {
+                    cv::Mat img = cv::imread(entry.path().string());
+                    pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>);
+                    pcl::io::loadPCDFile(pcd_path, *cloud);
 
-    void captureFrame() {
-        std::vector<cv::Point2f> img_corners;
-        std::vector<pcl::PointXYZ> pc_corners;
+                    std::vector<cv::Point2f> img_corners;
+                    std::vector<pcl::PointXYZ> pc_corners;
 
-        if (calibrator_->extractImageCorners(last_image_, img_corners) &&
-            calibrator_->extractLidarCorners(last_cloud_, pc_corners)) {
-            all_img_pts_.push_back(img_corners);
-            all_pc_pts_.push_back(pc_corners);
-            RCLCPP_INFO(this->get_logger(), "Captured frame %zu", all_img_pts_.size());
+                    if (calibrator_->extractImageCorners(img, img_corners) &&
+                        calibrator_->extractLidarCorners(cloud, pc_corners)) {
+                        all_img_pts.push_back(img_corners);
+                        all_pc_pts.push_back(pc_corners);
+                        RCLCPP_INFO(this->get_logger(), "[OK] Processed pair: %s", base_name.c_str());
+                    } else {
+                        RCLCPP_WARN(this->get_logger(), "[SKIP] Could not detect board in: %s", base_name.c_str());
+                    }
+                }
+            }
+        }
+
+        if (all_img_pts.size() >= 5) {
+            calibrator_->solveExtrinsics(all_img_pts, all_pc_pts);
+            calibrator_->saveResults("calibration_results.yaml");
+            auto metrics = calibrator_->computeMetrics(all_img_pts, all_pc_pts);
+            RCLCPP_INFO(this->get_logger(), "Calibration Successful! RMSE: %.3f px", metrics.rmse_pixels);
         } else {
-            RCLCPP_ERROR(this->get_logger(), "Failed to detect board in both sensors!");
+            RCLCPP_ERROR(this->get_logger(), "Insufficient valid frames (Found %zu, need 5+)", all_img_pts.size());
         }
-    }
-
-    void runCalibration() {
-        if (all_img_pts_.size() < 5) {
-            RCLCPP_WARN(this->get_logger(), "Need at least 5 frames!");
-            return;
-        }
-        calibrator_->solveExtrinsics(all_img_pts_, all_pc_pts_);
-        calibrator_->saveResults("calibration_results.yaml");
-        RCLCPP_INFO(this->get_logger(), "Calibration Complete! Results saved.");
     }
 
     cv::Mat last_image_;
     pcl::PointCloud<pcl::PointXYZI>::Ptr last_cloud_{new pcl::PointCloud<pcl::PointXYZI>};
-    std::vector<std::vector<cv::Point2f>> all_img_pts_;
-    std::vector<std::vector<pcl::PointXYZ>> all_pc_pts_;
     std::unique_ptr<Calibrator> calibrator_;
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr img_sub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pc_sub_;
