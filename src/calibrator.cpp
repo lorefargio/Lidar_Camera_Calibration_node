@@ -13,12 +13,15 @@ Calibrator::Calibrator(const CalibrationConfig& config) : config_(config) {
 
 bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners) {
     cv::Size board_size(config_.board_width, config_.board_height);
-    return cv::findChessboardCornersSB(image, board_size, corners, cv::CALIB_CB_ACCURACY);
+    bool found = cv::findChessboardCornersSB(image, board_size, corners, cv::CALIB_CB_ACCURACY);
+    if (!found) {
+        std::cout << "[DEBUG] Camera: Checkerboard not found in image. Check board_width/height and lighting." << std::endl;
+    }
+    return found;
 }
 
 bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, std::vector<pcl::PointXYZ>& corners) {
-    // 1. Intensity-based Pre-filtering (Specific for Pandar40P)
-    // Most checkerboards have high-reflectivity white squares.
+    // 1. Intensity-based Pre-filtering
     pcl::PointCloud<pcl::PointXYZI>::Ptr filtered_cloud(new pcl::PointCloud<pcl::PointXYZI>);
     for (const auto& pt : cloud->points) {
         if (pt.intensity > config_.intensity_threshold) {
@@ -26,7 +29,10 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
         }
     }
 
-    if (filtered_cloud->empty()) return false;
+    if (filtered_cloud->empty()) {
+        std::cout << "[DEBUG] LiDAR: 0 points left after intensity filter (Threshold: " << config_.intensity_threshold << "). Try lowering it." << std::endl;
+        return false;
+    }
 
     // 2. RANSAC Plane Fitting
     pcl::SACSegmentation<pcl::PointXYZI> seg;
@@ -35,11 +41,14 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
     seg.setOptimizeCoefficients(true);
     seg.setModelType(pcl::SACMODEL_PLANE);
     seg.setMethodType(pcl::SAC_RANSAC);
-    seg.setDistanceThreshold(0.03);
+    seg.setDistanceThreshold(0.05); // Increased slightly for robustness
     seg.setInputCloud(filtered_cloud);
     seg.segment(*inliers, *coefficients);
 
-    if (inliers->indices.empty()) return false;
+    if (inliers->indices.empty()) {
+        std::cout << "[DEBUG] LiDAR: RANSAC failed to find a plane in the filtered cloud." << std::endl;
+        return false;
+    }
 
     pcl::PointCloud<pcl::PointXYZI>::Ptr plane_cloud(new pcl::PointCloud<pcl::PointXYZI>);
     pcl::ExtractIndices<pcl::PointXYZI> extract;
@@ -57,7 +66,10 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
     ec.setInputCloud(plane_cloud);
     ec.extract(cluster_indices);
 
-    if (cluster_indices.empty()) return false;
+    if (cluster_indices.empty()) {
+        std::cout << "[DEBUG] LiDAR: No clusters found (Tolerance: " << config_.cluster_tolerance << ", Points: " << plane_cloud->size() << ")." << std::endl;
+        return false;
+    }
 
     // 4. PCA for Corner Extraction
     pcl::PointCloud<pcl::PointXYZI>::Ptr board_cluster(new pcl::PointCloud<pcl::PointXYZI>);
@@ -101,7 +113,6 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
         }
     }
 
-    // 1. Coarse Initialization via PnP
     cv::Mat rvec, tvec;
     cv::solvePnP(obj_pts, img_pts, config_.K, config_.D, rvec, tvec);
     
@@ -110,7 +121,6 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
         translation_[i] = tvec.at<double>(i);
     }
 
-    // 2. Fine Optimization via Ceres
     ceres::Problem problem;
     for(size_t i=0; i<img_pts.size(); ++i) {
         problem.AddResidualBlock(
@@ -125,7 +135,6 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
 
-    // Update Matrix R and t
     cv::Mat final_rvec = (cv::Mat_<double>(3,1) << rotation_aa_[0], rotation_aa_[1], rotation_aa_[2]);
     cv::Rodrigues(final_rvec, R_);
     t_ = (cv::Mat_<double>(3,1) << translation_[0], translation_[1], translation_[2]);
