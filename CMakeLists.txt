@@ -26,11 +26,16 @@ add_executable(calibration_node
   src/calibrator.cpp
 )
 
+# Use ament_target_dependencies for ROS packages
+ament_target_dependencies(calibration_node
+  rclcpp
+  sensor_msgs
+  cv_bridge
+  pcl_conversions
+)
+
+# Link non-ament packages manually
 target_link_libraries(calibration_node
-  ${rclcpp_TARGETS}
-  ${sensor_msgs_TARGETS}
-  ${cv_bridge_TARGETS}
-  pcl_conversions::pcl_conversions
   ${OpenCV_LIBRARIES}
   ${PCL_LIBRARIES}
   ${CERES_LIBRARIES}

@@ -59,8 +59,9 @@ Run the calibration node on your captured snapshots. This mode allows for repeat
 *   **OS:** Ubuntu 22.04 with ROS2 Humble.
 *   **Libraries:** OpenCV, PCL (standard), and Ceres Solver.
     ```bash
-    sudo apt install libgoogle-ceres-dev
+    sudo apt install libceres-dev
     ```
+> **Note:** During build, you may see PCL warnings regarding `pcap` or `png` features. These can be ignored as they do not affect the calibration logic.
 *   **Build:**
     ```bash
     colcon build --packages-select lidar_camera_calibration_node
