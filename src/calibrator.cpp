@@ -60,41 +60,43 @@ bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point
 }
 
 bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, std::vector<pcl::PointXYZ>& corners) {
-    // 1. Initial cleaning and intensity filtering
-    pcl::PointCloud<pcl::PointXYZ>::Ptr cloud_xyz(new pcl::PointCloud<pcl::PointXYZ>);
+    if (cloud->empty()) return false;
+
+    // 1. Pre-process: Filter NaNs and Intensity (Like your perception_node.cpp)
+    pcl::PointCloud<pcl::PointXYZI>::Ptr processed_cloud(new pcl::PointCloud<pcl::PointXYZI>);
     for (const auto& pt : cloud->points) {
         if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z) && 
             pt.intensity > config_.intensity_threshold) {
-            cloud_xyz->push_back(pcl::PointXYZ(pt.x, pt.y, pt.z));
+            processed_cloud->push_back(pt);
         }
     }
 
-    if (cloud_xyz->points.size() < (size_t)config_.min_cluster_size) {
-        std::cout << "[DEBUG] LiDAR: Too few points after intensity filter (" << cloud_xyz->size() << ")." << std::endl;
-        return false;
+    if (processed_cloud->empty()) return false;
+
+    // 2. VoxelGrid Downsampling (Like your euclidean_clusterer.cpp)
+    if (processed_cloud->size() > 500) {
+        pcl::PointCloud<pcl::PointXYZI>::Ptr filtered_cloud(new pcl::PointCloud<pcl::PointXYZI>);
+        pcl::VoxelGrid<pcl::PointXYZI> vg;
+        vg.setInputCloud(processed_cloud);
+        vg.setLeafSize(0.02f, 0.02f, 0.02f); 
+        vg.filter(*filtered_cloud);
+        processed_cloud = filtered_cloud;
     }
 
-    // 2. VoxelGrid for stability
-    pcl::VoxelGrid<pcl::PointXYZ> vg;
-    vg.setInputCloud(cloud_xyz);
-    vg.setLeafSize(0.01f, 0.01f, 0.01f); 
-    pcl::PointCloud<pcl::PointXYZ>::Ptr cleaned_cloud(new pcl::PointCloud<pcl::PointXYZ>);
-    vg.filter(*cleaned_cloud);
-    cleaned_cloud->is_dense = true;
+    processed_cloud->is_dense = true;
 
-    std::cout << "[DEBUG] LiDAR: " << cleaned_cloud->size() << " points ready for clustering." << std::endl;
+    // 3. Initialize KdTree using PCL Ptr type (Avoids alignment crashes)
+    pcl::search::KdTree<pcl::PointXYZI>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZI>);
+    tree->setInputCloud(processed_cloud);
 
-    // 3. Euclidean Clustering using PointXYZ
+    // 4. Euclidean Clustering
     std::vector<pcl::PointIndices> cluster_indices;
-    pcl::EuclideanClusterExtraction<pcl::PointXYZ> ec;
+    pcl::EuclideanClusterExtraction<pcl::PointXYZI> ec;
     ec.setClusterTolerance(config_.cluster_tolerance);
     ec.setMinClusterSize(config_.min_cluster_size);
     ec.setMaxClusterSize(config_.max_cluster_size);
-    
-    auto tree = std::make_shared<pcl::search::KdTree<pcl::PointXYZ>>();
-    tree->setInputCloud(cleaned_cloud);
     ec.setSearchMethod(tree);
-    ec.setInputCloud(cleaned_cloud);
+    ec.setInputCloud(processed_cloud);
     ec.extract(cluster_indices);
 
     if (cluster_indices.empty()) {
@@ -104,11 +106,13 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
 
     bool found_board = false;
     for (const auto& indices : cluster_indices) {
-        pcl::PointCloud<pcl::PointXYZ>::Ptr cluster(new pcl::PointCloud<pcl::PointXYZ>);
-        for (int index : indices.indices) cluster->push_back((*cleaned_cloud)[index]);
+        pcl::PointCloud<pcl::PointXYZI>::Ptr cluster(new pcl::PointCloud<pcl::PointXYZI>);
+        for (const auto& idx : indices.indices) {
+            cluster->push_back(processed_cloud->points[idx]);
+        }
 
-        // 4. RANSAC Plane Fitting
-        pcl::SACSegmentation<pcl::PointXYZ> seg;
+        // 5. Plane Fitting on Cluster
+        pcl::SACSegmentation<pcl::PointXYZI> seg;
         pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
         pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
         seg.setOptimizeCoefficients(true);
@@ -120,8 +124,8 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
 
         if (inliers->indices.size() < (size_t)config_.min_cluster_size * 0.5) continue;
 
-        // 5. PCA for Dimensions
-        pcl::PCA<pcl::PointXYZ> pca;
+        // 6. PCA for Dimensions
+        pcl::PCA<pcl::PointXYZI> pca;
         pca.setInputCloud(cluster);
         Eigen::Matrix3f eigen_vectors = pca.getEigenVectors();
         Eigen::Vector3f mean = pca.getMean().head<3>();
@@ -138,7 +142,7 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
         float width = max_x - min_x;
         float height = max_y - min_y;
 
-        std::cout << "[DEBUG] LiDAR: Candidate Dimensions: " << width << "x" << height << "m" << std::endl;
+        std::cout << "[DEBUG] LiDAR: Candidate Cluster - Dims: " << width << "x" << height << "m, Points: " << cluster->size() << std::endl;
 
         float tol_w = config_.board_dimension_width * 0.35;
         float tol_h = config_.board_dimension_height * 0.35;
@@ -162,7 +166,7 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
     }
 
     if (!found_board) {
-        std::cout << "[DEBUG] LiDAR: No cluster matched board dimensions." << std::endl;
+        std::cout << "[DEBUG] LiDAR: No cluster matched board dimensions (" << config_.board_dimension_width << "x" << config_.board_dimension_height << ")." << std::endl;
         return false;
     }
 
