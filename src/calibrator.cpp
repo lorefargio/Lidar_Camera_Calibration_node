@@ -1,6 +1,7 @@
 #include "calibrator.hpp"
 #include <pcl/filters/extract_indices.h>
 #include <pcl/filters/passthrough.h>
+#include <pcl/filters/voxel_grid.h>
 #include <pcl/common/transforms.h>
 #include <pcl/search/kdtree.h>
 #include <memory>
@@ -76,17 +77,28 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
         std::cout << "[DEBUG] LiDAR: Too few points for clustering (" << filtered_cloud->size() << " points). Try lowering intensity_threshold." << std::endl;
         return false;
     }
-    filtered_cloud->is_dense = true; // Important for KdTree efficiency
-    std::cout << "[DEBUG] LiDAR: " << filtered_cloud->size() << " valid points passed intensity filter." << std::endl;
 
-    // 2. Euclidean Clustering (Cluster first to isolate the board from noise)
+    // 2. Clean cloud: Remove duplicates and stabilize for FLANN
+    pcl::VoxelGrid<pcl::PointXYZI> vg;
+    vg.setInputCloud(filtered_cloud);
+    vg.setLeafSize(0.01f, 0.01f, 0.01f); // 1cm grid to merge identical points
+    pcl::PointCloud<pcl::PointXYZI>::Ptr cleaned_cloud(new pcl::PointCloud<pcl::PointXYZI>);
+    vg.filter(*cleaned_cloud);
+    cleaned_cloud->is_dense = true;
+
+    std::cout << "[DEBUG] LiDAR: " << cleaned_cloud->size() << " points after VoxelGrid (removed duplicates)." << std::endl;
+
+    // 3. Euclidean Clustering
     std::vector<pcl::PointIndices> cluster_indices;
     pcl::EuclideanClusterExtraction<pcl::PointXYZI> ec;
     ec.setClusterTolerance(config_.cluster_tolerance);
     ec.setMinClusterSize(config_.min_cluster_size);
     ec.setMaxClusterSize(config_.max_cluster_size);
-    ec.setSearchMethod(std::make_shared<pcl::search::KdTree<pcl::PointXYZI>>());
-    ec.setInputCloud(filtered_cloud);
+    
+    auto tree = std::make_shared<pcl::search::KdTree<pcl::PointXYZI>>();
+    tree->setInputCloud(cleaned_cloud);
+    ec.setSearchMethod(tree);
+    ec.setInputCloud(cleaned_cloud);
     ec.extract(cluster_indices);
 
     if (cluster_indices.empty()) {
@@ -100,7 +112,7 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
 
     for (const auto& indices : cluster_indices) {
         pcl::PointCloud<pcl::PointXYZI>::Ptr cluster(new pcl::PointCloud<pcl::PointXYZI>);
-        for (int index : indices.indices) cluster->push_back((*filtered_cloud)[index]);
+        for (int index : indices.indices) cluster->push_back((*cleaned_cloud)[index]);
 
         // 3. RANSAC Plane Fitting on Cluster
         pcl::SACSegmentation<pcl::PointXYZI> seg;
