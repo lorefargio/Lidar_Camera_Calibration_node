@@ -2,6 +2,7 @@
 #include <pcl/filters/extract_indices.h>
 #include <pcl/filters/passthrough.h>
 #include <pcl/filters/voxel_grid.h>
+#include <pcl/filters/filter.h>
 #include <pcl/common/transforms.h>
 #include <pcl/search/kdtree.h>
 #include <memory>
@@ -64,29 +65,40 @@ bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point
 }
 
 bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, std::vector<pcl::PointXYZ>& corners) {
-    // 1. Intensity-based Pre-filtering and NaN removal
+    // 1. Rigorous NaN removal and Intensity filtering
     pcl::PointCloud<pcl::PointXYZI>::Ptr filtered_cloud(new pcl::PointCloud<pcl::PointXYZI>);
-    for (const auto& pt : cloud->points) {
+    std::vector<int> nan_indices;
+    pcl::removeNaNFromPointCloud(*cloud, *filtered_cloud, nan_indices);
+
+    pcl::PointCloud<pcl::PointXYZI>::Ptr intensity_cloud(new pcl::PointCloud<pcl::PointXYZI>);
+    for (const auto& pt : filtered_cloud->points) {
         if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z) && 
             pt.intensity > config_.intensity_threshold) {
-            filtered_cloud->push_back(pt);
+            intensity_cloud->push_back(pt);
         }
     }
 
-    if (filtered_cloud->points.size() < 10) {
-        std::cout << "[DEBUG] LiDAR: Too few points for clustering (" << filtered_cloud->size() << " points). Try lowering intensity_threshold." << std::endl;
+    if (intensity_cloud->points.size() < 10) {
+        std::cout << "[DEBUG] LiDAR: Too few points after filtering (" << intensity_cloud->size() << ")." << std::endl;
         return false;
     }
 
-    // 2. Clean cloud: Remove duplicates and stabilize for FLANN
+    // 2. VoxelGrid to merge duplicates and stabilize
     pcl::VoxelGrid<pcl::PointXYZI> vg;
-    vg.setInputCloud(filtered_cloud);
-    vg.setLeafSize(0.01f, 0.01f, 0.01f); // 1cm grid to merge identical points
+    vg.setInputCloud(intensity_cloud);
+    vg.setLeafSize(0.01f, 0.01f, 0.01f); 
     pcl::PointCloud<pcl::PointXYZI>::Ptr cleaned_cloud(new pcl::PointCloud<pcl::PointXYZI>);
     vg.filter(*cleaned_cloud);
-    cleaned_cloud->is_dense = true;
+    
+    // Final check for NaNs after VoxelGrid (just in case)
+    pcl::PointCloud<pcl::PointXYZI>::Ptr final_cloud(new pcl::PointCloud<pcl::PointXYZI>);
+    std::vector<int> final_indices;
+    pcl::removeNaNFromPointCloud(*cleaned_cloud, *final_cloud, final_indices);
+    final_cloud->is_dense = true;
 
-    std::cout << "[DEBUG] LiDAR: " << cleaned_cloud->size() << " points after VoxelGrid (removed duplicates)." << std::endl;
+    std::cout << "[DEBUG] LiDAR: " << final_cloud->size() << " points ready for clustering." << std::endl;
+
+    if (final_cloud->empty()) return false;
 
     // 3. Euclidean Clustering
     std::vector<pcl::PointIndices> cluster_indices;
@@ -96,13 +108,13 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
     ec.setMaxClusterSize(config_.max_cluster_size);
     
     auto tree = std::make_shared<pcl::search::KdTree<pcl::PointXYZI>>();
-    tree->setInputCloud(cleaned_cloud);
+    tree->setInputCloud(final_cloud);
     ec.setSearchMethod(tree);
-    ec.setInputCloud(cleaned_cloud);
+    ec.setInputCloud(final_cloud);
     ec.extract(cluster_indices);
 
     if (cluster_indices.empty()) {
-        std::cout << "[DEBUG] LiDAR: No clusters found (Tolerance: " << config_.cluster_tolerance << ", Points: " << filtered_cloud->size() << ")." << std::endl;
+        std::cout << "[DEBUG] LiDAR: No clusters found (Tolerance: " << config_.cluster_tolerance << ", Points: " << final_cloud->size() << ")." << std::endl;
         return false;
     }
     std::cout << "[DEBUG] LiDAR: Found " << cluster_indices.size() << " clusters." << std::endl;
@@ -112,7 +124,7 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
 
     for (const auto& indices : cluster_indices) {
         pcl::PointCloud<pcl::PointXYZI>::Ptr cluster(new pcl::PointCloud<pcl::PointXYZI>);
-        for (int index : indices.indices) cluster->push_back((*cleaned_cloud)[index]);
+        for (int index : indices.indices) cluster->push_back((*final_cloud)[index]);
 
         // 3. RANSAC Plane Fitting on Cluster
         pcl::SACSegmentation<pcl::PointXYZI> seg;
