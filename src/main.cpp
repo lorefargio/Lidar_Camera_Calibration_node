@@ -83,7 +83,11 @@ private:
                 if (fs::exists(pcd_path)) {
                     cv::Mat img = cv::imread(entry.path().string());
                     pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>);
-                    pcl::io::loadPCDFile(pcd_path, *cloud);
+                    if (pcl::io::loadPCDFile(pcd_path, *cloud) == -1) {
+                        RCLCPP_ERROR(this->get_logger(), "Failed to load PCD: %s", pcd_path.c_str());
+                        continue;
+                    }
+                    RCLCPP_DEBUG(this->get_logger(), "Loaded PCD: %s (%zu points)", pcd_path.c_str(), cloud->size());
 
                     std::vector<cv::Point2f> img_corners;
                     std::vector<pcl::PointXYZ> pc_corners;

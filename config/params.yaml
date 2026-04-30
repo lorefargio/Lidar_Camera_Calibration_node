@@ -8,11 +8,11 @@ lidar_camera_calibration_node:
     board_dimension_height: 0.274 # Physical board height in meters
 
     # LiDAR Preprocessing (Clustering)
-    # Lower intensity for A4 paper and higher tolerance for sparse points
-    intensity_threshold: 10.0 
-    cluster_tolerance: 0.15
-    min_cluster_size: 50
-    max_cluster_size: 10000
+    # Set intensity very low to catch all points, and increase tolerance
+    intensity_threshold: 1.0 
+    cluster_tolerance: 0.30  # Increased from 0.15
+    min_cluster_size: 20     # Decreased from 50
+    max_cluster_size: 20000
 
     # ZED2i default (Will be overwritten by CameraInfo topic if available)
     camera_matrix: [1050.0, 0.0, 960.0, 

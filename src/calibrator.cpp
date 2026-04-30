@@ -133,9 +133,12 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
         float width = max_x - min_x;
         float height = max_y - min_y;
 
-        // Tolerance for dimensions (20%)
-        float tol_w = config_.board_dimension_width * 0.25;
-        float tol_h = config_.board_dimension_height * 0.25;
+        std::cout << "[DEBUG] LiDAR: Cluster candidate found. Size: " << cluster->size() 
+                  << " points, Dimensions: " << width << "x" << height << "m" << std::endl;
+
+        // Tolerance for dimensions (30% for debug)
+        float tol_w = config_.board_dimension_width * 0.35;
+        float tol_h = config_.board_dimension_height * 0.35;
 
         bool width_match = (std::abs(width - config_.board_dimension_width) < tol_w) || (std::abs(width - config_.board_dimension_height) < tol_w);
         bool height_match = (std::abs(height - config_.board_dimension_height) < tol_h) || (std::abs(height - config_.board_dimension_width) < tol_h);
