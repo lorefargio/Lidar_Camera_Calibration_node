@@ -63,19 +63,21 @@ bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point
 }
 
 bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, std::vector<pcl::PointXYZ>& corners) {
-    // 1. Intensity-based Pre-filtering
+    // 1. Intensity-based Pre-filtering and NaN removal
     pcl::PointCloud<pcl::PointXYZI>::Ptr filtered_cloud(new pcl::PointCloud<pcl::PointXYZI>);
     for (const auto& pt : cloud->points) {
-        if (pt.intensity > config_.intensity_threshold) {
+        if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z) && 
+            pt.intensity > config_.intensity_threshold) {
             filtered_cloud->push_back(pt);
         }
     }
 
-    if (filtered_cloud->empty()) {
-        std::cout << "[DEBUG] LiDAR: 0 points left after intensity filter (Threshold: " << config_.intensity_threshold << "). Try lowering it." << std::endl;
+    if (filtered_cloud->points.size() < 10) {
+        std::cout << "[DEBUG] LiDAR: Too few points for clustering (" << filtered_cloud->size() << " points). Try lowering intensity_threshold." << std::endl;
         return false;
     }
-    std::cout << "[DEBUG] LiDAR: " << filtered_cloud->size() << " points passed intensity filter." << std::endl;
+    filtered_cloud->is_dense = true; // Important for KdTree efficiency
+    std::cout << "[DEBUG] LiDAR: " << filtered_cloud->size() << " valid points passed intensity filter." << std::endl;
 
     // 2. Euclidean Clustering (Cluster first to isolate the board from noise)
     std::vector<pcl::PointIndices> cluster_indices;
