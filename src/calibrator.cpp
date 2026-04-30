@@ -2,9 +2,13 @@
 #include <pcl/filters/extract_indices.h>
 #include <pcl/filters/passthrough.h>
 #include <pcl/filters/voxel_grid.h>
+#include <pcl/filters/impl/voxel_grid.hpp>
 #include <pcl/filters/filter.h>
 #include <pcl/common/transforms.h>
 #include <pcl/search/kdtree.h>
+#include <pcl/search/impl/kdtree.hpp>
+#include <pcl/segmentation/extract_clusters.h>
+#include <pcl/segmentation/impl/extract_clusters.hpp>
 #include <memory>
 
 Calibrator::Calibrator(const CalibrationConfig& config) : config_(config) {
@@ -15,7 +19,6 @@ Calibrator::Calibrator(const CalibrationConfig& config) : config_(config) {
 
 bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners) {
     cv::Size board_size(config_.board_width, config_.board_height);
-    
     cv::Mat gray;
     if (image.channels() == 3) cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
     else gray = image.clone();
@@ -51,45 +54,49 @@ bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point
         cv::Mat debug_img = image.clone();
         cv::putText(debug_img, "DETECTION FAILED", cv::Point(50, 50), cv::FONT_HERSHEY_SIMPLEX, 1, cv::Scalar(0, 0, 255), 2);
         cv::imwrite("debug_failed_camera.png", debug_img);
-        std::cout << "[DEBUG] Camera: FAILED. Saved 'debug_failed_camera.png' for inspection." << std::endl;
+        std::cout << "[DEBUG] Camera: FAILED." << std::endl;
     } else {
         std::cout << "[DEBUG] Camera: SUCCESS! Found " << corners.size() << " corners." << std::endl;
     }
-    
     return found;
 }
 
 bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, std::vector<pcl::PointXYZ>& corners) {
-    if (cloud->empty()) return false;
+    if (!cloud || cloud->empty()) return false;
 
-    // 1. Pre-process: Filter NaNs and Intensity (Like your perception_node.cpp)
-    pcl::PointCloud<pcl::PointXYZI>::Ptr processed_cloud(new pcl::PointCloud<pcl::PointXYZI>);
-    for (const auto& pt : cloud->points) {
-        if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z) && 
-            pt.intensity > config_.intensity_threshold) {
-            processed_cloud->push_back(pt);
-        }
+    // 1. Rigorous Pre-processing (Perception-style)
+    pcl::PointCloud<pcl::PointXYZI>::Ptr processed_cloud(new pcl::PointCloud<pcl::PointXYZI>(*cloud));
+    
+    auto it = std::remove_if(processed_cloud->points.begin(), processed_cloud->points.end(), [&](const pcl::PointXYZI& pt) {
+        return !std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z) || pt.intensity < config_.intensity_threshold;
+    });
+    
+    if (it != processed_cloud->points.end()) {
+        processed_cloud->points.erase(it, processed_cloud->points.end());
     }
+    processed_cloud->width = static_cast<uint32_t>(processed_cloud->points.size());
+    processed_cloud->height = 1;
+    processed_cloud->is_dense = true;
 
-    if (processed_cloud->empty()) return false;
+    if (processed_cloud->points.size() < 10) return false;
 
-    // 2. VoxelGrid Downsampling (Like your euclidean_clusterer.cpp)
-    if (processed_cloud->size() > 500) {
+    // 2. VoxelGrid Downsampling
+    if (processed_cloud->size() > 5000) {
         pcl::PointCloud<pcl::PointXYZI>::Ptr filtered_cloud(new pcl::PointCloud<pcl::PointXYZI>);
         pcl::VoxelGrid<pcl::PointXYZI> vg;
         vg.setInputCloud(processed_cloud);
-        vg.setLeafSize(0.02f, 0.02f, 0.02f); 
+        vg.setLeafSize(0.04f, 0.04f, 0.04f); 
         vg.filter(*filtered_cloud);
         processed_cloud = filtered_cloud;
     }
 
-    processed_cloud->is_dense = true;
+    if (processed_cloud->empty()) return false;
+    std::cout << "[DEBUG] LiDAR: " << processed_cloud->size() << " points ready for clustering." << std::endl;
 
-    // 3. Initialize KdTree using PCL Ptr type (Avoids alignment crashes)
+    // 3. KdTree and Clustering
     pcl::search::KdTree<pcl::PointXYZI>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZI>);
     tree->setInputCloud(processed_cloud);
 
-    // 4. Euclidean Clustering
     std::vector<pcl::PointIndices> cluster_indices;
     pcl::EuclideanClusterExtraction<pcl::PointXYZI> ec;
     ec.setClusterTolerance(config_.cluster_tolerance);
@@ -111,7 +118,6 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
             cluster->push_back(processed_cloud->points[idx]);
         }
 
-        // 5. Plane Fitting on Cluster
         pcl::SACSegmentation<pcl::PointXYZI> seg;
         pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
         pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
@@ -124,7 +130,6 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
 
         if (inliers->indices.size() < (size_t)config_.min_cluster_size * 0.5) continue;
 
-        // 6. PCA for Dimensions
         pcl::PCA<pcl::PointXYZI> pca;
         pca.setInputCloud(cluster);
         Eigen::Matrix3f eigen_vectors = pca.getEigenVectors();
@@ -142,7 +147,7 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
         float width = max_x - min_x;
         float height = max_y - min_y;
 
-        std::cout << "[DEBUG] LiDAR: Candidate Cluster - Dims: " << width << "x" << height << "m, Points: " << cluster->size() << std::endl;
+        std::cout << "[DEBUG] LiDAR: Candidate Cluster Dims: " << width << "x" << height << "m" << std::endl;
 
         float tol_w = config_.board_dimension_width * 0.35;
         float tol_h = config_.board_dimension_height * 0.35;
@@ -166,10 +171,9 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
     }
 
     if (!found_board) {
-        std::cout << "[DEBUG] LiDAR: No cluster matched board dimensions (" << config_.board_dimension_width << "x" << config_.board_dimension_height << ")." << std::endl;
+        std::cout << "[DEBUG] LiDAR: No cluster matched board dimensions." << std::endl;
         return false;
     }
-
     return true;
 }
 
@@ -177,22 +181,18 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
                                const std::vector<std::vector<pcl::PointXYZ>>& all_lidar) {
     std::vector<cv::Point2f> img_pts;
     std::vector<cv::Point3f> obj_pts;
-    
     for(size_t i=0; i<all_img.size(); ++i) {
         for(size_t j=0; j<all_img[i].size(); ++j) {
             img_pts.push_back(all_img[i][j]);
             obj_pts.push_back(cv::Point3f(all_lidar[i][j].x, all_lidar[i][j].y, all_lidar[i][j].z));
         }
     }
-
     cv::Mat rvec, tvec;
     cv::solvePnP(obj_pts, img_pts, config_.K, config_.D, rvec, tvec);
-    
     for(int i=0; i<3; ++i) {
         rotation_aa_[i] = rvec.at<double>(i);
         translation_[i] = tvec.at<double>(i);
     }
-
     ceres::Problem problem;
     for(size_t i=0; i<img_pts.size(); ++i) {
         problem.AddResidualBlock(
@@ -200,13 +200,11 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
                 new ReprojectionCost(img_pts[i].x, img_pts[i].y, obj_pts[i].x, obj_pts[i].y, obj_pts[i].z, config_.K)),
             new ceres::HuberLoss(1.0), rotation_aa_, translation_);
     }
-
     ceres::Solver::Options options;
     options.linear_solver_type = ceres::DENSE_SCHUR;
     options.max_num_iterations = 100;
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
-
     cv::Mat final_rvec = (cv::Mat_<double>(3,1) << rotation_aa_[0], rotation_aa_[1], rotation_aa_[2]);
     cv::Rodrigues(final_rvec, R_);
     t_ = (cv::Mat_<double>(3,1) << translation_[0], translation_[1], translation_[2]);
@@ -233,23 +231,17 @@ CalibrationMetrics Calibrator::computeMetrics(const std::vector<std::vector<cv::
     CalibrationMetrics metrics = {0.0, 0.0, 0};
     double total_sq_error = 0.0;
     int total_points = 0;
-
     for (size_t f = 0; f < image_points.size(); ++f) {
         if (image_points[f].size() != lidar_points[f].size()) continue;
-
         for (size_t i = 0; i < image_points[f].size(); ++i) {
             const auto& pt_l = lidar_points[f][i];
             const auto& pt_img = image_points[f][i];
-
             cv::Mat P_l = (cv::Mat_<double>(3, 1) << pt_l.x, pt_l.y, pt_l.z);
             cv::Mat P_c = R_ * P_l + t_;
-
             double z = P_c.at<double>(2);
             if (z <= 0) continue;
-
             double u = config_.K.at<double>(0, 0) * P_c.at<double>(0) / z + config_.K.at<double>(0, 2);
             double v = config_.K.at<double>(1, 1) * P_c.at<double>(1) / z + config_.K.at<double>(1, 2);
-
             double err_sq = std::pow(u - pt_img.x, 2) + std::pow(v - pt_img.y, 2);
             total_sq_error += err_sq;
             metrics.max_error_pixels = std::max(metrics.max_error_pixels, std::sqrt(err_sq));
@@ -257,11 +249,7 @@ CalibrationMetrics Calibrator::computeMetrics(const std::vector<std::vector<cv::
         }
         metrics.successful_frames++;
     }
-
-    if (total_points > 0) {
-        metrics.rmse_pixels = std::sqrt(total_sq_error / total_points);
-    }
-
+    if (total_points > 0) metrics.rmse_pixels = std::sqrt(total_sq_error / total_points);
     return metrics;
 }
 
