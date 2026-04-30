@@ -52,7 +52,7 @@ bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point
     if (!found) {
         // SAVE DEBUG IMAGE
         cv::Mat debug_img = image.clone();
-        cv::putText(debug_img, "DETECTION FAILED", (50, 50), cv2::FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2);
+	cv::putText(debug_img, "DETECTION FAILED", cv::Point(50, 50), cv::FONT_HERSHEY_SIMPLEX, 1, cv::Scalar(0, 0, 255), 2);
         cv::imwrite("debug_failed_camera.png", debug_img);
         std::cout << "[DEBUG] Camera: FAILED. Saved 'debug_failed_camera.png' for inspection." << std::endl;
     } else {
