@@ -4,6 +4,8 @@ lidar_camera_calibration_node:
     board_width: 10
     board_height: 7
     square_size: 0.025  # 25mm
+    board_dimension_width: 0.386  # Physical board width in meters
+    board_dimension_height: 0.274 # Physical board height in meters
 
     # LiDAR Preprocessing (Clustering)
     # Lower intensity for A4 paper and higher tolerance for sparse points

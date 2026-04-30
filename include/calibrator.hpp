@@ -18,6 +18,8 @@ struct CalibrationConfig {
     int board_width;
     int board_height;
     double square_size;
+    double board_dimension_width;
+    double board_dimension_height;
     double cluster_tolerance;
     int min_cluster_size;
     int max_cluster_size;

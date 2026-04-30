@@ -75,71 +75,95 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
         std::cout << "[DEBUG] LiDAR: 0 points left after intensity filter (Threshold: " << config_.intensity_threshold << "). Try lowering it." << std::endl;
         return false;
     }
+    std::cout << "[DEBUG] LiDAR: " << filtered_cloud->size() << " points passed intensity filter." << std::endl;
 
-    // 2. RANSAC Plane Fitting
-    pcl::SACSegmentation<pcl::PointXYZI> seg;
-    pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
-    pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
-    seg.setOptimizeCoefficients(true);
-    seg.setModelType(pcl::SACMODEL_PLANE);
-    seg.setMethodType(pcl::SAC_RANSAC);
-    seg.setDistanceThreshold(0.08); // Increased for non-planar board tolerance
-    seg.setInputCloud(filtered_cloud);
-    seg.segment(*inliers, *coefficients);
-
-    if (inliers->indices.empty()) {
-        std::cout << "[DEBUG] LiDAR: RANSAC failed to find a plane in the filtered cloud." << std::endl;
-        return false;
-    }
-
-    pcl::PointCloud<pcl::PointXYZI>::Ptr plane_cloud(new pcl::PointCloud<pcl::PointXYZI>);
-    pcl::ExtractIndices<pcl::PointXYZI> extract;
-    extract.setInputCloud(filtered_cloud);
-    extract.setIndices(inliers);
-    extract.filter(*plane_cloud);
-
-    // 3. Euclidean Clustering
+    // 2. Euclidean Clustering (Cluster first to isolate the board from noise)
     std::vector<pcl::PointIndices> cluster_indices;
     pcl::EuclideanClusterExtraction<pcl::PointXYZI> ec;
     ec.setClusterTolerance(config_.cluster_tolerance);
     ec.setMinClusterSize(config_.min_cluster_size);
     ec.setMaxClusterSize(config_.max_cluster_size);
     ec.setSearchMethod(std::make_shared<pcl::search::KdTree<pcl::PointXYZI>>());
-    ec.setInputCloud(plane_cloud);
+    ec.setInputCloud(filtered_cloud);
     ec.extract(cluster_indices);
 
     if (cluster_indices.empty()) {
-        std::cout << "[DEBUG] LiDAR: No clusters found (Tolerance: " << config_.cluster_tolerance << ", Points: " << plane_cloud->size() << ")." << std::endl;
+        std::cout << "[DEBUG] LiDAR: No clusters found (Tolerance: " << config_.cluster_tolerance << ", Points: " << filtered_cloud->size() << ")." << std::endl;
+        return false;
+    }
+    std::cout << "[DEBUG] LiDAR: Found " << cluster_indices.size() << " clusters." << std::endl;
+
+    pcl::PointCloud<pcl::PointXYZI>::Ptr board_cluster(new pcl::PointCloud<pcl::PointXYZI>);
+    bool found_board = false;
+
+    for (const auto& indices : cluster_indices) {
+        pcl::PointCloud<pcl::PointXYZI>::Ptr cluster(new pcl::PointCloud<pcl::PointXYZI>);
+        for (int index : indices.indices) cluster->push_back((*filtered_cloud)[index]);
+
+        // 3. RANSAC Plane Fitting on Cluster
+        pcl::SACSegmentation<pcl::PointXYZI> seg;
+        pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
+        pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
+        seg.setOptimizeCoefficients(true);
+        seg.setModelType(pcl::SACMODEL_PLANE);
+        seg.setMethodType(pcl::SAC_RANSAC);
+        seg.setDistanceThreshold(0.05); 
+        seg.setInputCloud(cluster);
+        seg.segment(*inliers, *coefficients);
+
+        if (inliers->indices.size() < (size_t)config_.min_cluster_size * 0.5) continue;
+
+        // 4. PCA for Dimension Validation
+        pcl::PCA<pcl::PointXYZI> pca;
+        pca.setInputCloud(cluster);
+        Eigen::Vector3f eigen_values = pca.getEigenValues();
+        Eigen::Matrix3f eigen_vectors = pca.getEigenVectors();
+        Eigen::Vector3f mean = pca.getMean().head<3>();
+
+        // Project points to PCA space to get dimensions
+        float min_x = 1e6, max_x = -1e6, min_y = 1e6, max_y = -1e6;
+        for (const auto& pt : cluster->points) {
+            Eigen::Vector3f p(pt.x - mean[0], pt.y - mean[1], pt.z - mean[2]);
+            float x = p.dot(eigen_vectors.col(0));
+            float y = p.dot(eigen_vectors.col(1));
+            min_x = std::min(min_x, x); max_x = std::max(max_x, x);
+            min_y = std::min(min_y, y); max_y = std::max(max_y, y);
+        }
+
+        float width = max_x - min_x;
+        float height = max_y - min_y;
+
+        // Tolerance for dimensions (20%)
+        float tol_w = config_.board_dimension_width * 0.25;
+        float tol_h = config_.board_dimension_height * 0.25;
+
+        bool width_match = (std::abs(width - config_.board_dimension_width) < tol_w) || (std::abs(width - config_.board_dimension_height) < tol_w);
+        bool height_match = (std::abs(height - config_.board_dimension_height) < tol_h) || (std::abs(height - config_.board_dimension_width) < tol_h);
+
+        if (width_match && height_match) {
+            board_cluster = cluster;
+            found_board = true;
+            std::cout << "[DEBUG] LiDAR: Valid board cluster found! Dimensions: " << width << "x" << height << "m" << std::endl;
+            
+            // Re-calculate corners based on this validated cluster
+            auto get_corner = [&](float x, float y) {
+                Eigen::Vector3f p = mean + x * eigen_vectors.col(0) + y * eigen_vectors.col(1);
+                return pcl::PointXYZ(p.x(), p.y(), p.z());
+            };
+            corners.clear();
+            corners.push_back(get_corner(min_x, min_y));
+            corners.push_back(get_corner(max_x, min_y));
+            corners.push_back(get_corner(max_x, max_y));
+            corners.push_back(get_corner(min_x, max_y));
+            break;
+        }
+    }
+
+    if (!found_board) {
+        std::cout << "[DEBUG] LiDAR: No cluster matched board dimensions (" << config_.board_dimension_width << "x" << config_.board_dimension_height << "m)." << std::endl;
         return false;
     }
 
-    // 4. PCA for Corner Extraction
-    pcl::PointCloud<pcl::PointXYZI>::Ptr board_cluster(new pcl::PointCloud<pcl::PointXYZI>);
-    for (int index : cluster_indices[0].indices) board_cluster->push_back((*plane_cloud)[index]);
-
-    pcl::PCA<pcl::PointXYZI> pca;
-    pca.setInputCloud(board_cluster);
-    Eigen::Matrix3f eigen_vectors = pca.getEigenVectors();
-    Eigen::Vector3f mean = pca.getMean().head<3>();
-
-    float min_x = 1e6, max_x = -1e6, min_y = 1e6, max_y = -1e6;
-    for (const auto& pt : board_cluster->points) {
-        Eigen::Vector3f p(pt.x - mean[0], pt.y - mean[1], pt.z - mean[2]);
-        float x = p.dot(eigen_vectors.col(0));
-        float y = p.dot(eigen_vectors.col(1));
-        min_x = std::min(min_x, x); max_x = std::max(max_x, x);
-        min_y = std::min(min_y, y); max_y = std::max(max_y, y);
-    }
-
-    auto get_corner = [&](float x, float y) {
-        Eigen::Vector3f p = mean + x * eigen_vectors.col(0) + y * eigen_vectors.col(1);
-        return pcl::PointXYZ(p.x(), p.y(), p.z());
-    };
-
-    corners.push_back(get_corner(min_x, min_y));
-    corners.push_back(get_corner(max_x, min_y));
-    corners.push_back(get_corner(max_x, max_y));
-    corners.push_back(get_corner(min_x, max_y));
     return true;
 }
 

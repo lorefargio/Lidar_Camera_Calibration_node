@@ -16,18 +16,28 @@ public:
         CalibrationConfig config;
         
         // Declare and Load Parameters
-        this->declare_parameter("board_width", 9);
-        this->declare_parameter("board_height", 6);
-        this->declare_parameter("intensity_threshold", 50.0);
-        this->declare_parameter("snapshot_dir", ""); // Path to snapshots
+        this->declare_parameter("board_width", 10);
+        this->declare_parameter("board_height", 7);
+        this->declare_parameter("square_size", 0.025);
+        this->declare_parameter("board_dimension_width", 0.6);  // Physical board width in meters
+        this->declare_parameter("board_dimension_height", 0.4); // Physical board height in meters
+        this->declare_parameter("intensity_threshold", 10.0);
+        this->declare_parameter("cluster_tolerance", 0.15);
+        this->declare_parameter("min_cluster_size", 50);
+        this->declare_parameter("max_cluster_size", 10000);
+        this->declare_parameter("snapshot_dir", ""); 
 
         config.board_width = this->get_parameter("board_width").as_int();
         config.board_height = this->get_parameter("board_height").as_int();
+        config.square_size = this->get_parameter("square_size").as_double();
+        config.board_dimension_width = this->get_parameter("board_dimension_width").as_double();
+        config.board_dimension_height = this->get_parameter("board_dimension_height").as_double();
         config.intensity_threshold = this->get_parameter("intensity_threshold").as_double();
-        config.cluster_tolerance = 0.05;
-        config.min_cluster_size = 100;
-        config.max_cluster_size = 10000;
-        config.K = cv::Mat::eye(3, 3, CV_64F); // Will be updated by camera_info
+        config.cluster_tolerance = this->get_parameter("cluster_tolerance").as_double();
+        config.min_cluster_size = this->get_parameter("min_cluster_size").as_int();
+        config.max_cluster_size = this->get_parameter("max_cluster_size").as_int();
+        
+        config.K = cv::Mat::eye(3, 3, CV_64F); 
         config.D = cv::Mat::zeros(1, 5, CV_64F);
 
         calibrator_ = std::make_unique<Calibrator>(config);
