@@ -4,6 +4,7 @@
 #include <pcl/filters/passthrough.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/filters/impl/voxel_grid.hpp>
+#include <pcl/filters/statistical_outlier_removal.h>
 #include <pcl/filters/filter.h>
 #include <pcl/common/transforms.h>
 #include <pcl/search/kdtree.h>
@@ -81,57 +82,71 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
         pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_0_original.pcd", *cloud);
     }
 
-    // 1. Rigorous Pre-processing (Perception-style)
-    pcl::PointCloud<pcl::PointXYZI>::Ptr processed_cloud(
-        new pcl::PointCloud<pcl::PointXYZI>);
+    // 1. ROI + Intensity Filter
+    pcl::PointCloud<pcl::PointXYZI>::Ptr processed_cloud(new pcl::PointCloud<pcl::PointXYZI>);
     for (const auto &pt : cloud->points) {
       if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z)) {
-
-        // --- ROI FILTER ---
-        // Y = Fronte, X = Destra, Z = Alto
-        // Teniamo solo i punti che si trovano:
-        // - Da 0.5 a 5.0 metri di distanza davanti al LiDAR (Y)
-        // - In un corridoio largo 3 metri (-1.5m a +1.5m a destra/sinistra) (X)
-        // - Ad un'altezza tra -1.0m (escludiamo il pavimento se possibile) e
-        // +2.0m (Z)
-        if (pt.y > 0 && pt.y < 5.0 && pt.x > -3 && pt.x < 3 &&
-            pt.z > -2.0 && pt.z < 2.0) {
-
+        if (pt.y > 0.5 && pt.y < 5.0 && pt.x > -2.5 && pt.x < 2.5 &&
+            pt.z > -1.5 && pt.z < 2.0 && pt.intensity > config_.intensity_threshold) {
           processed_cloud->push_back(pt);
         }
       }
     }
-    processed_cloud->width = processed_cloud->size();
-    processed_cloud->height = 1;
-    processed_cloud->is_dense = true;
 
-    if (processed_cloud->points.size() < 10)
-      return false;
+    if (processed_cloud->size() < 10) return false;
+
+    // 2. Statistical Outlier Removal (Precision Step)
+    pcl::StatisticalOutlierRemoval<pcl::PointXYZI> sor;
+    sor.setInputCloud(processed_cloud);
+    sor.setMeanK(50);
+    sor.setStddevMulThresh(1.0);
+    pcl::PointCloud<pcl::PointXYZI>::Ptr sor_cloud(new pcl::PointCloud<pcl::PointXYZI>);
+    sor.filter(*sor_cloud);
+    processed_cloud = sor_cloud;
+
+    // 3. Ground Removal
+    pcl::SACSegmentation<pcl::PointXYZI> ground_seg;
+    pcl::PointIndices::Ptr ground_inliers(new pcl::PointIndices);
+    pcl::ModelCoefficients::Ptr ground_coeffs(new pcl::ModelCoefficients);
+    ground_seg.setOptimizeCoefficients(true);
+    ground_seg.setModelType(pcl::SACMODEL_PLANE);
+    ground_seg.setMethodType(pcl::SAC_RANSAC);
+    ground_seg.setDistanceThreshold(0.06); 
+    ground_seg.setInputCloud(processed_cloud);
+    ground_seg.segment(*ground_inliers, *ground_coeffs);
+
+    if (ground_inliers->indices.size() > (processed_cloud->size() * 0.3)) {
+        if (std::abs(ground_coeffs->values[2]) > 0.8) {
+            pcl::ExtractIndices<pcl::PointXYZI> extract;
+            extract.setInputCloud(processed_cloud);
+            extract.setIndices(ground_inliers);
+            extract.setNegative(true);
+            pcl::PointCloud<pcl::PointXYZI>::Ptr no_ground_cloud(new pcl::PointCloud<pcl::PointXYZI>);
+            extract.filter(*no_ground_cloud);
+            processed_cloud = no_ground_cloud;
+        }
+    }
 
     if (!debug_prefix.empty()) {
         pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_1_preprocessed.pcd", *processed_cloud);
     }
 
-    // 2. VoxelGrid Downsampling
-    if (processed_cloud->size() > 5000) {
+    // 4. VoxelGrid (Solo se necessario e molto fine)
+    if (processed_cloud->size() > 50000) {
         pcl::PointCloud<pcl::PointXYZI>::Ptr filtered_cloud(new pcl::PointCloud<pcl::PointXYZI>);
         pcl::VoxelGrid<pcl::PointXYZI> vg;
         vg.setInputCloud(processed_cloud);
-        vg.setLeafSize(0.02f, 0.02f, 0.02f); 
+        vg.setLeafSize(0.01f, 0.01f, 0.01f); 
         vg.filter(*filtered_cloud);
         processed_cloud = filtered_cloud;
-        if (!debug_prefix.empty()) {
-            pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_2_voxel.pcd", *processed_cloud);
-        }
     }
 
     if (processed_cloud->empty()) return false;
     std::cout << "[DEBUG] LiDAR: " << processed_cloud->size() << " points ready for clustering." << std::endl;
 
-    // 3. KdTree and Clustering
+    // 5. Clustering
     pcl::search::KdTree<pcl::PointXYZI>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZI>);
     tree->setInputCloud(processed_cloud);
-
     std::vector<pcl::PointIndices> cluster_indices;
     pcl::EuclideanClusterExtraction<pcl::PointXYZI> ec;
     ec.setClusterTolerance(config_.cluster_tolerance);
@@ -140,11 +155,6 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
     ec.setSearchMethod(tree);
     ec.setInputCloud(processed_cloud);
     ec.extract(cluster_indices);
-
-    if (cluster_indices.empty()) {
-        std::cout << "[DEBUG] LiDAR: No clusters found." << std::endl;
-        return false;
-    }
 
     bool found_board = false;
     int cluster_count = 0;
@@ -155,25 +165,12 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
         for (const auto& idx : indices.indices) {
             pcl::PointXYZI pt = processed_cloud->points[idx];
             cluster->push_back(pt);
-            
-            // Per il debug unificato: assegniamo un'intensità fissa a ogni cluster (es. 10, 20, 30...)
             pt.intensity = (cluster_count + 1) * 10.0f;
             all_clusters_cloud->push_back(pt);
         }
         cluster_count++;
 
-        pcl::SACSegmentation<pcl::PointXYZI> seg;
-        pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
-        pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
-        seg.setOptimizeCoefficients(true);
-        seg.setModelType(pcl::SACMODEL_PLANE);
-        seg.setMethodType(pcl::SAC_RANSAC);
-        seg.setDistanceThreshold(0.04); 
-        seg.setInputCloud(cluster);
-        seg.segment(*inliers, *coefficients);
-
-        if (inliers->indices.size() < (size_t)config_.min_cluster_size * 0.4) continue;
-
+        // Calcolo dimensioni
         pcl::PCA<pcl::PointXYZI> pca;
         pca.setInputCloud(cluster);
         Eigen::Matrix3f eigen_vectors = pca.getEigenVectors();
@@ -190,33 +187,60 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
 
         float width = max_x - min_x;
         float height = max_y - min_y;
-
-        // Assicuriamoci che 'width' sia sempre la dimensione maggiore per il confronto
         if (width < height) std::swap(width, height);
         float target_w = std::max(config_.board_dimension_width, config_.board_dimension_height);
         float target_h = std::min(config_.board_dimension_width, config_.board_dimension_height);
 
-        std::cout << "[DEBUG] LiDAR: Cluster " << (cluster_count-1) << " Dims: " << width << "x" << height 
-                  << "m (Target: " << target_w << "x" << target_h << ")" << std::endl;
+        std::cout << "[DEBUG] LiDAR: Cluster " << (cluster_count-1) << " Dims: " << width << "x" << height << "m" << std::endl;
 
-        float tol_w = target_w * 0.20; // Alziamo leggermente al 20% per sicurezza
-        float tol_h = target_h * 0.20;
-
-        if (std::abs(width - target_w) < tol_w && std::abs(height - target_h) < tol_h) {
+        if (std::abs(width - target_w) < target_w * 0.20 && std::abs(height - target_h) < target_h * 0.20) {
             found_board = true;
+            
+            // 6. Refinement Finale del Piano (Precisione Millimetrica)
+            pcl::SACSegmentation<pcl::PointXYZI> final_seg;
+            pcl::PointIndices::Ptr board_inliers(new pcl::PointIndices);
+            pcl::ModelCoefficients::Ptr board_coeffs(new pcl::ModelCoefficients);
+            final_seg.setOptimizeCoefficients(true);
+            final_seg.setModelType(pcl::SACMODEL_PLANE);
+            final_seg.setMethodType(pcl::SAC_RANSAC);
+            final_seg.setDistanceThreshold(0.02); 
+            final_seg.setInputCloud(cluster);
+            final_seg.segment(*board_inliers, *board_coeffs);
+            
+            pcl::PointCloud<pcl::PointXYZI>::Ptr final_board_cloud(new pcl::PointCloud<pcl::PointXYZI>);
+            pcl::ExtractIndices<pcl::PointXYZI> extract;
+            extract.setInputCloud(cluster);
+            extract.setIndices(board_inliers);
+            extract.filter(*final_board_cloud);
+
             if (!debug_prefix.empty()) {
-                pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_4_board_cluster.pcd", *cluster);
+                pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_4_board_cluster.pcd", *final_board_cloud);
             }
-            // ... (resto della logica dei corner)
+            
+            // PCA Finale sui punti puliti
+            pcl::PCA<pcl::PointXYZI> pca_final;
+            pca_final.setInputCloud(final_board_cloud);
+            Eigen::Matrix3f ev = pca_final.getEigenVectors();
+            Eigen::Vector3f m = pca_final.getMean().head<3>();
+
+            float fx_min = 1e6, fx_max = -1e6, fy_min = 1e6, fy_max = -1e6;
+            for (const auto& pt : final_board_cloud->points) {
+                Eigen::Vector3f p(pt.x - m[0], pt.y - m[1], pt.z - m[2]);
+                float x = p.dot(ev.col(0));
+                float y = p.dot(ev.col(1));
+                fx_min = std::min(fx_min, x); fx_max = std::max(fx_max, x);
+                fy_min = std::min(fy_min, y); fy_max = std::max(fy_max, y);
+            }
+
             auto get_corner = [&](float x, float y) {
-                Eigen::Vector3f p = mean + x * eigen_vectors.col(0) + y * eigen_vectors.col(1);
+                Eigen::Vector3f p = m + x * ev.col(0) + y * ev.col(1);
                 return pcl::PointXYZ(p.x(), p.y(), p.z());
             };
             corners.clear();
-            corners.push_back(get_corner(min_x, min_y));
-            corners.push_back(get_corner(max_x, min_y));
-            corners.push_back(get_corner(max_x, max_y));
-            corners.push_back(get_corner(min_x, max_y));
+            corners.push_back(get_corner(fx_min, fy_min));
+            corners.push_back(get_corner(fx_max, fy_min));
+            corners.push_back(get_corner(fx_max, fy_max));
+            corners.push_back(get_corner(fx_min, fy_max));
             break;
         }
     }
