@@ -148,14 +148,17 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
 
     bool found_board = false;
     int cluster_count = 0;
+    pcl::PointCloud<pcl::PointXYZI>::Ptr all_clusters_cloud(new pcl::PointCloud<pcl::PointXYZI>);
+
     for (const auto& indices : cluster_indices) {
         pcl::PointCloud<pcl::PointXYZI>::Ptr cluster(new pcl::PointCloud<pcl::PointXYZI>);
         for (const auto& idx : indices.indices) {
-            cluster->push_back(processed_cloud->points[idx]);
-        }
-
-        if (!debug_prefix.empty() && cluster_count < 10) { // Save first 10 clusters for inspection
-             pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_3_cluster_" + std::to_string(cluster_count) + ".pcd", *cluster);
+            pcl::PointXYZI pt = processed_cloud->points[idx];
+            cluster->push_back(pt);
+            
+            // Per il debug unificato: assegniamo un'intensità fissa a ogni cluster (es. 10, 20, 30...)
+            pt.intensity = (cluster_count + 1) * 10.0f;
+            all_clusters_cloud->push_back(pt);
         }
         cluster_count++;
 
@@ -165,11 +168,11 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
         seg.setOptimizeCoefficients(true);
         seg.setModelType(pcl::SACMODEL_PLANE);
         seg.setMethodType(pcl::SAC_RANSAC);
-        seg.setDistanceThreshold(0.05); 
+        seg.setDistanceThreshold(0.04); 
         seg.setInputCloud(cluster);
         seg.segment(*inliers, *coefficients);
 
-        if (inliers->indices.size() < (size_t)config_.min_cluster_size * 0.5) continue;
+        if (inliers->indices.size() < (size_t)config_.min_cluster_size * 0.4) continue;
 
         pcl::PCA<pcl::PointXYZI> pca;
         pca.setInputCloud(cluster);
@@ -188,19 +191,23 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
         float width = max_x - min_x;
         float height = max_y - min_y;
 
-        std::cout << "[DEBUG] LiDAR: Candidate Cluster Dims: " << width << "x" << height << "m" << std::endl;
+        // Assicuriamoci che 'width' sia sempre la dimensione maggiore per il confronto
+        if (width < height) std::swap(width, height);
+        float target_w = std::max(config_.board_dimension_width, config_.board_dimension_height);
+        float target_h = std::min(config_.board_dimension_width, config_.board_dimension_height);
 
-        float tol_w = config_.board_dimension_width * 0.35;
-        float tol_h = config_.board_dimension_height * 0.35;
+        std::cout << "[DEBUG] LiDAR: Cluster " << (cluster_count-1) << " Dims: " << width << "x" << height 
+                  << "m (Target: " << target_w << "x" << target_h << ")" << std::endl;
 
-        bool width_match = (std::abs(width - config_.board_dimension_width) < tol_w) || (std::abs(width - config_.board_dimension_height) < tol_w);
-        bool height_match = (std::abs(height - config_.board_dimension_height) < tol_h) || (std::abs(height - config_.board_dimension_width) < tol_h);
+        float tol_w = target_w * 0.20; // Alziamo leggermente al 20% per sicurezza
+        float tol_h = target_h * 0.20;
 
-        if (width_match && height_match) {
+        if (std::abs(width - target_w) < tol_w && std::abs(height - target_h) < tol_h) {
             found_board = true;
             if (!debug_prefix.empty()) {
                 pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_4_board_cluster.pcd", *cluster);
             }
+            // ... (resto della logica dei corner)
             auto get_corner = [&](float x, float y) {
                 Eigen::Vector3f p = mean + x * eigen_vectors.col(0) + y * eigen_vectors.col(1);
                 return pcl::PointXYZ(p.x(), p.y(), p.z());
@@ -212,6 +219,10 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
             corners.push_back(get_corner(min_x, max_y));
             break;
         }
+    }
+
+    if (!debug_prefix.empty() && !all_clusters_cloud->empty()) {
+        pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_3_all_clusters.pcd", *all_clusters_cloud);
     }
 
     if (!found_board) {
