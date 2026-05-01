@@ -26,6 +26,7 @@ public:
         this->declare_parameter("min_cluster_size", 50);
         this->declare_parameter("max_cluster_size", 10000);
         this->declare_parameter("snapshot_dir", ""); 
+        this->declare_parameter("save_debug_data", true);
 
         config.board_width = this->get_parameter("board_width").as_int();
         config.board_height = this->get_parameter("board_height").as_int();
@@ -36,6 +37,7 @@ public:
         config.cluster_tolerance = this->get_parameter("cluster_tolerance").as_double();
         config.min_cluster_size = this->get_parameter("min_cluster_size").as_int();
         config.max_cluster_size = this->get_parameter("max_cluster_size").as_int();
+        save_debug_data_ = this->get_parameter("save_debug_data").as_bool();
         
         config.K = cv::Mat::eye(3, 3, CV_64F); 
         config.D = cv::Mat::zeros(1, 5, CV_64F);
@@ -92,13 +94,17 @@ private:
                     std::vector<cv::Point2f> img_corners;
                     std::vector<pcl::PointXYZ> pc_corners;
 
-                    if (calibrator_->extractImageCorners(img, img_corners) &&
-                        calibrator_->extractLidarCorners(cloud, pc_corners)) {
+                    std::string prefix = save_debug_data_ ? base_name : "";
+                    bool img_ok = calibrator_->extractImageCorners(img, img_corners, prefix);
+                    bool pc_ok = calibrator_->extractLidarCorners(cloud, pc_corners, prefix);
+
+                    if (img_ok && pc_ok) {
                         all_img_pts.push_back(img_corners);
                         all_pc_pts.push_back(pc_corners);
                         RCLCPP_INFO(this->get_logger(), "[OK] Processed pair: %s", base_name.c_str());
                     } else {
-                        RCLCPP_WARN(this->get_logger(), "[SKIP] Could not detect board in: %s", base_name.c_str());
+                        RCLCPP_WARN(this->get_logger(), "[SKIP] Could not detect board in: %s (Img: %s, PC: %s)", 
+                                   base_name.c_str(), img_ok ? "OK" : "FAIL", pc_ok ? "OK" : "FAIL");
                     }
                 }
             }
@@ -116,6 +122,7 @@ private:
 
     cv::Mat last_image_;
     pcl::PointCloud<pcl::PointXYZI>::Ptr last_cloud_{new pcl::PointCloud<pcl::PointXYZI>};
+    bool save_debug_data_;
     std::unique_ptr<Calibrator> calibrator_;
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr img_sub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr pc_sub_;

@@ -65,8 +65,8 @@ class Calibrator {
 public:
     Calibrator(const CalibrationConfig& config);
     
-    bool extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners);
-    bool extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, std::vector<pcl::PointXYZ>& corners);
+    bool extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners, const std::string& debug_prefix = "");
+    bool extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, std::vector<pcl::PointXYZ>& corners, const std::string& debug_prefix = "");
     
     void solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_image_points,
                         const std::vector<std::vector<pcl::PointXYZ>>& all_lidar_points);

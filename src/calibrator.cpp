@@ -1,4 +1,5 @@
 #include "calibrator.hpp"
+#include <pcl/io/pcd_io.h>
 #include <pcl/filters/extract_indices.h>
 #include <pcl/filters/passthrough.h>
 #include <pcl/filters/voxel_grid.h>
@@ -10,14 +11,18 @@
 #include <pcl/segmentation/extract_clusters.h>
 #include <pcl/segmentation/impl/extract_clusters.hpp>
 #include <memory>
+#include <filesystem>
+
+namespace fs = std::filesystem;
 
 Calibrator::Calibrator(const CalibrationConfig& config) : config_(config) {
     R_ = cv::Mat::eye(3, 3, CV_64F);
     t_ = cv::Mat::zeros(3, 1, CV_64F);
     for(int i=0; i<3; ++i) { rotation_aa_[i] = 0.0; translation_[i] = 0.0; }
+    if (!fs::exists("debug")) fs::create_directory("debug");
 }
 
-bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners) {
+bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners, const std::string& debug_prefix) {
     cv::Size board_size(config_.board_width, config_.board_height);
     cv::Mat gray;
     if (image.channels() == 3) cv::cvtColor(image, gray, cv::COLOR_BGR2GRAY);
@@ -50,10 +55,18 @@ bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point
         }
     }
 
-    if (!found) {
+    if (!debug_prefix.empty()) {
         cv::Mat debug_img = image.clone();
-        cv::putText(debug_img, "DETECTION FAILED", cv::Point(50, 50), cv::FONT_HERSHEY_SIMPLEX, 1, cv::Scalar(0, 0, 255), 2);
-        cv::imwrite("debug_failed_camera.png", debug_img);
+        if (found) {
+            cv::drawChessboardCorners(debug_img, board_size, corners, found);
+            cv::imwrite("debug/" + debug_prefix + "_camera_success.png", debug_img);
+        } else {
+            cv::putText(debug_img, "DETECTION FAILED", cv::Point(50, 50), cv::FONT_HERSHEY_SIMPLEX, 1, cv::Scalar(0, 0, 255), 2);
+            cv::imwrite("debug/" + debug_prefix + "_camera_failed.png", debug_img);
+        }
+    }
+
+    if (!found) {
         std::cout << "[DEBUG] Camera: FAILED." << std::endl;
     } else {
         std::cout << "[DEBUG] Camera: SUCCESS! Found " << corners.size() << " corners." << std::endl;
@@ -61,8 +74,12 @@ bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point
     return found;
 }
 
-bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, std::vector<pcl::PointXYZ>& corners) {
+bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, std::vector<pcl::PointXYZ>& corners, const std::string& debug_prefix) {
     if (!cloud || cloud->empty()) return false;
+
+    if (!debug_prefix.empty()) {
+        pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_0_original.pcd", *cloud);
+    }
 
     // 1. Rigorous Pre-processing (Perception-style)
     pcl::PointCloud<pcl::PointXYZI>::Ptr processed_cloud(new pcl::PointCloud<pcl::PointXYZI>(*cloud));
@@ -80,6 +97,10 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
 
     if (processed_cloud->points.size() < 10) return false;
 
+    if (!debug_prefix.empty()) {
+        pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_1_preprocessed.pcd", *processed_cloud);
+    }
+
     // 2. VoxelGrid Downsampling
     if (processed_cloud->size() > 5000) {
         pcl::PointCloud<pcl::PointXYZI>::Ptr filtered_cloud(new pcl::PointCloud<pcl::PointXYZI>);
@@ -88,6 +109,9 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
         vg.setLeafSize(0.04f, 0.04f, 0.04f); 
         vg.filter(*filtered_cloud);
         processed_cloud = filtered_cloud;
+        if (!debug_prefix.empty()) {
+            pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_2_voxel.pcd", *processed_cloud);
+        }
     }
 
     if (processed_cloud->empty()) return false;
@@ -112,11 +136,17 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
     }
 
     bool found_board = false;
+    int cluster_count = 0;
     for (const auto& indices : cluster_indices) {
         pcl::PointCloud<pcl::PointXYZI>::Ptr cluster(new pcl::PointCloud<pcl::PointXYZI>);
         for (const auto& idx : indices.indices) {
             cluster->push_back(processed_cloud->points[idx]);
         }
+
+        if (!debug_prefix.empty() && cluster_count < 10) { // Save first 10 clusters for inspection
+             pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_3_cluster_" + std::to_string(cluster_count) + ".pcd", *cluster);
+        }
+        cluster_count++;
 
         pcl::SACSegmentation<pcl::PointXYZI> seg;
         pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
@@ -157,6 +187,9 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
 
         if (width_match && height_match) {
             found_board = true;
+            if (!debug_prefix.empty()) {
+                pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_4_board_cluster.pcd", *cluster);
+            }
             auto get_corner = [&](float x, float y) {
                 Eigen::Vector3f p = mean + x * eigen_vectors.col(0) + y * eigen_vectors.col(1);
                 return pcl::PointXYZ(p.x(), p.y(), p.z());
