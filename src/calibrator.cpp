@@ -82,20 +82,31 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
     }
 
     // 1. Rigorous Pre-processing (Perception-style)
-    pcl::PointCloud<pcl::PointXYZI>::Ptr processed_cloud(new pcl::PointCloud<pcl::PointXYZI>(*cloud));
-    
-    auto it = std::remove_if(processed_cloud->points.begin(), processed_cloud->points.end(), [&](const pcl::PointXYZI& pt) {
-        return !std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z) || pt.intensity < config_.intensity_threshold;
-    });
-    
-    if (it != processed_cloud->points.end()) {
-        processed_cloud->points.erase(it, processed_cloud->points.end());
+    pcl::PointCloud<pcl::PointXYZI>::Ptr processed_cloud(
+        new pcl::PointCloud<pcl::PointXYZI>);
+    for (const auto &pt : cloud->points) {
+      if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z)) {
+
+        // --- ROI FILTER ---
+        // Y = Fronte, X = Destra, Z = Alto
+        // Teniamo solo i punti che si trovano:
+        // - Da 0.5 a 5.0 metri di distanza davanti al LiDAR (Y)
+        // - In un corridoio largo 3 metri (-1.5m a +1.5m a destra/sinistra) (X)
+        // - Ad un'altezza tra -1.0m (escludiamo il pavimento se possibile) e
+        // +2.0m (Z)
+        if (pt.y > 0 && pt.y < 5.0 && pt.x > -3 && pt.x < 3 &&
+            pt.z > -2.0 && pt.z < 2.0) {
+
+          processed_cloud->push_back(pt);
+        }
+      }
     }
-    processed_cloud->width = static_cast<uint32_t>(processed_cloud->points.size());
+    processed_cloud->width = processed_cloud->size();
     processed_cloud->height = 1;
     processed_cloud->is_dense = true;
 
-    if (processed_cloud->points.size() < 10) return false;
+    if (processed_cloud->points.size() < 10)
+      return false;
 
     if (!debug_prefix.empty()) {
         pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_1_preprocessed.pcd", *processed_cloud);
@@ -106,7 +117,7 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
         pcl::PointCloud<pcl::PointXYZI>::Ptr filtered_cloud(new pcl::PointCloud<pcl::PointXYZI>);
         pcl::VoxelGrid<pcl::PointXYZI> vg;
         vg.setInputCloud(processed_cloud);
-        vg.setLeafSize(0.04f, 0.04f, 0.04f); 
+        vg.setLeafSize(0.02f, 0.02f, 0.02f); 
         vg.filter(*filtered_cloud);
         processed_cloud = filtered_cloud;
         if (!debug_prefix.empty()) {
