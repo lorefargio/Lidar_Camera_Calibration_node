@@ -43,7 +43,12 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
     LidarBoard board;
     if (!cloud || cloud->empty()) return board;
 
+    if (!debug_prefix.empty()) {
+        pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_raw.pcd", *cloud);
+    }
+
     pcl::PointCloud<pcl::PointXYZI>::Ptr processed(new pcl::PointCloud<pcl::PointXYZI>);
+    // ... ROI filtering ...
     for (const auto &pt : cloud->points) {
         if (std::isfinite(pt.x) && pt.y > config_.roi_y_min && pt.y < config_.roi_y_max && 
             pt.x > config_.roi_x_min && pt.x < config_.roi_x_max &&
@@ -54,6 +59,9 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
     }
 
     if (processed->size() < 10) return board;
+    if (!debug_prefix.empty()) {
+        pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_roi.pcd", *processed);
+    }
 
     pcl::search::KdTree<pcl::PointXYZI>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZI>);
     tree->setInputCloud(processed);
@@ -105,7 +113,7 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         float w = x_max - x_min, h = y_max - y_min;
         if (w < h) { std::swap(w, h); std::swap(ex, ey); }
 
-        if (std::abs(w - target_w) < target_w * 0.15 && std::abs(h - target_h) < target_h * 0.15) {
+        if (std::abs(w - target_w) < target_w * 0.20 && std::abs(h - target_h) < target_h * 0.20) {
             board.found = true;
             board.ex = ex; board.ey = ey;
             board.center = mean + ((x_min + x_max)/2.0f) * ex + ((y_min + y_max)/2.0f) * ey;
@@ -117,6 +125,9 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
                     Eigen::Vector3f p = board.center + x * ex + y * ey;
                     board.internal_corners.push_back(pcl::PointXYZ(p.x(), p.y(), p.z()));
                 }
+            }
+            if (!debug_prefix.empty()) {
+                pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_board.pcd", *cluster);
             }
             return board;
         }
@@ -135,12 +146,15 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
     cv::Mat r_seed, t_seed;
     bool seed_found = false;
 
+    int consensus_orient = -1;
+
     for (size_t f = 0; f < all_img.size(); ++f) {
         double min_err = 1e10;
         int best_orient = -1;
         std::vector<cv::Point3f> best_obj;
         cv::Mat br, bt;
 
+        // Try orientations
         for (int orient = 0; orient < 4; ++orient) {
             std::vector<cv::Point3f> test_obj;
             for (int i = 0; i < config_.board_height; ++i) {
@@ -160,18 +174,38 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
                 for (size_t k = 0; k < proj.size(); ++k) err += cv::norm(proj[k] - all_img[f][k]);
                 err /= proj.size();
 
-                if (err < min_err && (!seed_found || cv::norm(t - t_seed) < 1.0)) {
+                if (err < min_err) {
                     min_err = err; best_orient = orient; best_obj = test_obj; br = r; bt = t;
                 }
             }
         }
 
         if (best_orient != -1 && min_err < 20.0) {
-            if (!seed_found) { r_seed = br; t_seed = bt; seed_found = true; }
-            img_pts_all.insert(img_pts_all.end(), all_img[f].begin(), all_img[f].end());
-            obj_pts_all.insert(obj_pts_all.end(), best_obj.begin(), best_obj.end());
-            valid_frame_indices.push_back(f);
-            std::cout << "[INFO] Frame " << f << " matched (Orient: " << best_orient << ", Err: " << min_err << " px)" << std::endl;
+            // First valid frame defines the consensus orientation
+            if (consensus_orient == -1) {
+                consensus_orient = best_orient;
+                r_seed = br; t_seed = bt; seed_found = true;
+            }
+
+            // Enforce the consensus orientation for all frames
+            std::vector<cv::Point3f> consistent_obj;
+            for (int i = 0; i < config_.board_height; ++i) {
+                for (int j = 0; j < config_.board_width; ++j) {
+                    int jj = (consensus_orient & 1) ? (config_.board_width - 1 - j) : j;
+                    int ii = (consensus_orient & 2) ? (config_.board_height - 1 - i) : i;
+                    const auto& p = all_lidar[f].internal_corners[ii * config_.board_width + jj];
+                    consistent_obj.push_back(cv::Point3f(p.x, p.y, p.z));
+                }
+            }
+            
+            // Final check on consistent object points
+            cv::Mat r_final, t_final;
+            if (cv::solvePnP(consistent_obj, all_img[f], config_.K, config_.D, r_final, t_final)) {
+                img_pts_all.insert(img_pts_all.end(), all_img[f].begin(), all_img[f].end());
+                obj_pts_all.insert(obj_pts_all.end(), consistent_obj.begin(), consistent_obj.end());
+                valid_frame_indices.push_back(f);
+                std::cout << "[INFO] Frame " << f << " used consensus orientation " << consensus_orient << std::endl;
+            }
         }
     }
 
