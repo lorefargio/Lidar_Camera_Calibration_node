@@ -19,6 +19,7 @@ struct LidarBoard {
     Eigen::Vector3f center;
     Eigen::Vector3f ex;
     Eigen::Vector3f ey;
+    Eigen::Vector3f normal;
     bool found = false;
 };
 
@@ -52,20 +53,24 @@ struct ReprojectionCost {
     ReprojectionCost(double u, double v, float rel_x, float rel_y, 
                      const Eigen::Vector3f& center,
                      const cv::Mat& K, const cv::Mat& D,
-                     const Eigen::Vector3f& ex, const Eigen::Vector3f& ey)
+                     const Eigen::Vector3f& ex, const Eigen::Vector3f& ey,
+                     const Eigen::Vector3f& normal)
         : u_(u), v_(v), rel_x_(rel_x), rel_y_(rel_y), center_(center),
           fx_(K.at<double>(0,0)), fy_(K.at<double>(1,1)), 
           cx_(K.at<double>(0,2)), cy_(K.at<double>(1,2)),
-          ex_(ex), ey_(ey) {
+          ex_(ex), ey_(ey), normal_(normal) {
         for(int i=0; i<8; ++i) d_[i] = (i < D.total()) ? D.at<double>(i) : 0.0;
     }
 
     template <typename T>
     bool operator()(const T* const camera_rotation, const T* const camera_translation, 
                     const T* const frame_params, T* residuals) const {
+        // frame_params: [dx, dy, dz, da] 
+        // dz is along the normal
         T dx = frame_params[0];
         T dy = frame_params[1];
-        T da = frame_params[2];
+        T dz = frame_params[2];
+        T da = frame_params[3];
 
         T cos_a = ceres::cos(da);
         T sin_a = ceres::sin(da);
@@ -74,9 +79,9 @@ struct ReprojectionCost {
         T ly = T(rel_x_) * sin_a + T(rel_y_) * cos_a + dy;
 
         T p_l[3];
-        p_l[0] = T(center_.x()) + lx * T(ex_.x()) + ly * T(ey_.x());
-        p_l[1] = T(center_.y()) + lx * T(ex_.y()) + ly * T(ey_.y());
-        p_l[2] = T(center_.z()) + lx * T(ex_.z()) + ly * T(ey_.z());
+        p_l[0] = T(center_.x()) + lx * T(ex_.x()) + ly * T(ey_.x()) + dz * T(normal_.x());
+        p_l[1] = T(center_.y()) + lx * T(ex_.y()) + ly * T(ey_.y()) + dz * T(normal_.y());
+        p_l[2] = T(center_.z()) + lx * T(ex_.z()) + ly * T(ey_.z()) + dz * T(normal_.z());
 
         T p_c[3];
         ceres::AngleAxisRotatePoint(camera_rotation, p_l, p_c);
@@ -105,7 +110,7 @@ struct ReprojectionCost {
     Eigen::Vector3f center_;
     double fx_, fy_, cx_, cy_;
     double d_[8];
-    Eigen::Vector3f ex_, ey_;
+    Eigen::Vector3f ex_, ey_, normal_;
 };
 
 class Calibrator {
@@ -129,7 +134,9 @@ private:
     cv::Mat R_, t_;
     double rotation_aa_[3]; 
     double translation_[3];
-    std::vector<std::array<double, 3>> frame_params_; 
+    int consensus_orient_ = -1;
+    std::vector<std::array<double, 4>> frame_params_; // dx, dy, dz, da
+    std::vector<LidarBoard> all_lidar_boards_;
 };
 
 #endif
