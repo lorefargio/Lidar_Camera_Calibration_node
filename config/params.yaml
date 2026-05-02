@@ -15,8 +15,8 @@ lidar_camera_calibration_node:
     max_cluster_size: 2000     
     save_debug_data: true
 
-    # ZED2i default (Will be overwritten by CameraInfo topic if available)
-    camera_matrix: [1050.0, 0.0, 960.0, 
-                    0.0, 1050.0, 540.0, 
+    # ZED2i specific calibration from CameraInfo
+    camera_matrix: [997.5396118164062, 0.0, 482.9448547363281, 
+                    0.0, 997.5396118164062, 261.7842712402344, 
                     0.0, 0.0, 1.0]
-    distortion_coefficients: [0.0, 0.0, 0.0, 0.0, 0.0]
+    distortion_coefficients: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]

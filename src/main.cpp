@@ -39,8 +39,18 @@ public:
         config.max_cluster_size = this->get_parameter("max_cluster_size").as_int();
         save_debug_data_ = this->get_parameter("save_debug_data").as_bool();
         
-        config.K = cv::Mat::eye(3, 3, CV_64F); 
-        config.D = cv::Mat::zeros(1, 5, CV_64F);
+        // Load Camera Matrix and Distortion from params
+        this->declare_parameter("camera_matrix", std::vector<double>{997.5396, 0.0, 482.9448, 0.0, 997.5396, 261.7842, 0.0, 0.0, 1.0});
+        this->declare_parameter("distortion_coefficients", std::vector<double>{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0});
+        
+        auto k_vec = this->get_parameter("camera_matrix").as_double_array();
+        auto d_vec = this->get_parameter("distortion_coefficients").as_double_array();
+        
+        config.K = cv::Mat(3, 3, CV_64F).clone();
+        for(int i=0; i<9; i++) ((double*)config.K.data)[i] = k_vec[i];
+        
+        config.D = cv::Mat(d_vec.size(), 1, CV_64F).clone();
+        for(int i=0; i<d_vec.size(); i++) ((double*)config.D.data)[i] = d_vec[i];
 
         calibrator_ = std::make_unique<Calibrator>(config);
 

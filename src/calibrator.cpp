@@ -232,15 +232,21 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
                 fy_min = std::min(fy_min, y); fy_max = std::max(fy_max, y);
             }
 
-            auto get_corner = [&](float x, float y) {
+            auto get_internal_corner = [&](float x, float y) {
                 Eigen::Vector3f p = m + x * ev.col(0) + y * ev.col(1);
                 return pcl::PointXYZ(p.x(), p.y(), p.z());
             };
+
             corners.clear();
-            corners.push_back(get_corner(fx_min, fy_min));
-            corners.push_back(get_corner(fx_max, fy_min));
-            corners.push_back(get_corner(fx_max, fy_max));
-            corners.push_back(get_corner(fx_min, fy_max));
+            // Generate all internal corners in a grid that matches the camera detection order
+            // Row by row, from top-left to bottom-right
+            for (int i = 0; i < config_.board_height; ++i) {
+                for (int j = 0; j < config_.board_width; ++j) {
+                    float x = (j - (config_.board_width - 1) / 2.0f) * config_.square_size;
+                    float y = (i - (config_.board_height - 1) / 2.0f) * config_.square_size;
+                    corners.push_back(get_internal_corner(x, y));
+                }
+            }
             break;
         }
     }
@@ -258,14 +264,57 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
 
 void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_img,
                                const std::vector<std::vector<pcl::PointXYZ>>& all_lidar) {
+    if (all_img.empty() || all_img[0].empty()) return;
+
     std::vector<cv::Point2f> img_pts;
     std::vector<cv::Point3f> obj_pts;
-    for(size_t i=0; i<all_img.size(); ++i) {
-        for(size_t j=0; j<all_img[i].size(); ++j) {
-            img_pts.push_back(all_img[i][j]);
-            obj_pts.push_back(cv::Point3f(all_lidar[i][j].x, all_lidar[i][j].y, all_lidar[i][j].z));
+
+    // PCA axes can be flipped (180 deg ambiguity or mirror). 
+    // We try the 4 possible orientations of the LiDAR grid for the first frame 
+    // to find the one that matches the camera image.
+    double min_error = 1e10;
+    int best_orientation = 0;
+
+    for (int orient = 0; orient < 4; ++orient) {
+        std::vector<cv::Point2f> test_img = all_img[0];
+        std::vector<cv::Point3f> test_obj;
+        
+        // Orientations: 0: normal, 1: flip X, 2: flip Y, 3: flip both
+        for (int i = 0; i < config_.board_height; ++i) {
+            for (int j = 0; j < config_.board_width; ++j) {
+                int jj = (orient & 1) ? (config_.board_width - 1 - j) : j;
+                int ii = (orient & 2) ? (config_.board_height - 1 - i) : i;
+                const auto& p = all_lidar[0][ii * config_.board_width + jj];
+                test_obj.push_back(cv::Point3f(p.x, p.y, p.z));
+            }
+        }
+
+        cv::Mat r, t;
+        if (cv::solvePnP(test_obj, test_img, config_.K, config_.D, r, t)) {
+            std::vector<cv::Point2f> projected;
+            cv::projectPoints(test_obj, r, t, config_.K, config_.D, projected);
+            double err = 0;
+            for(size_t k=0; k<projected.size(); ++k) err += cv::norm(projected[k] - test_img[k]);
+            if (err < min_error) {
+                min_error = err;
+                best_orientation = orient;
+            }
         }
     }
+
+    // Now populate all points with the best orientation
+    for(size_t f=0; f<all_img.size(); ++f) {
+        for (int i = 0; i < config_.board_height; ++i) {
+            for (int j = 0; j < config_.board_width; ++j) {
+                int jj = (best_orientation & 1) ? (config_.board_width - 1 - j) : j;
+                int ii = (best_orientation & 2) ? (config_.board_height - 1 - i) : i;
+                img_pts.push_back(all_img[f][i * config_.board_width + j]);
+                const auto& p = all_lidar[f][ii * config_.board_width + jj];
+                obj_pts.push_back(cv::Point3f(p.x, p.y, p.z));
+            }
+        }
+    }
+
     cv::Mat rvec, tvec;
     cv::solvePnP(obj_pts, img_pts, config_.K, config_.D, rvec, tvec);
     for(int i=0; i<3; ++i) {
