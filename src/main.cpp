@@ -131,10 +131,11 @@ private:
 
         if (all_img_pts.size() >= 5) {
             calibrator_->solveExtrinsics(all_img_pts, all_lidar_boards);
-            calibrator_->saveResults("calibration_results.yaml");
             auto metrics = calibrator_->computeMetrics(all_img_pts, all_lidar_boards);
+            calibrator_->saveResults("calibration_results.yaml", metrics);
             RCLCPP_INFO(this->get_logger(), "Calibration Successful! RMSE: %.3f px", metrics.rmse_pixels);
-        } else {
+        }
+ else {
             RCLCPP_ERROR(this->get_logger(), "Insufficient valid frames (Found %zu, need 5+)", all_img_pts.size());
         }
     }

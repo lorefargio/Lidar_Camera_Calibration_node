@@ -127,7 +127,7 @@ public:
     void updateIntrinsics(const cv::Mat& K) { config_.K = K; }
     CalibrationMetrics computeMetrics(const std::vector<std::vector<cv::Point2f>>& image_points,
                                     const std::vector<LidarBoard>& all_lidar_boards);
-    void saveResults(const std::string& file_path);
+    void saveResults(const std::string& file_path, const CalibrationMetrics& metrics);
 
 private:
     CalibrationConfig config_;

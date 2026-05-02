@@ -339,9 +339,28 @@ CalibrationMetrics Calibrator::computeMetrics(const std::vector<std::vector<cv::
     return metrics;
 }
 
-void Calibrator::saveResults(const std::string& path) {
-    cv::FileStorage fs(path, cv::FileStorage::WRITE);
-    fs << "R" << R_ << "t" << t_;
-    cv::Mat rvec; cv::Rodrigues(R_, rvec); fs << "euler" << rvec;
-    fs.release();
+void Calibrator::saveResults(const std::string& path, const CalibrationMetrics& metrics) {
+    std::ofstream ofs(path);
+    if (!ofs.is_open()) return;
+
+    ofs << "extrinsic_calibration:\n";
+    ofs << "  rotation_matrix: [" 
+        << R_.at<double>(0,0) << ", " << R_.at<double>(0,1) << ", " << R_.at<double>(0,2) << ", "
+        << R_.at<double>(1,0) << ", " << R_.at<double>(1,1) << ", " << R_.at<double>(1,2) << ", "
+        << R_.at<double>(2,0) << ", " << R_.at<double>(2,1) << ", " << R_.at<double>(2,2) << "]\n";
+
+    ofs << "  translation_vector: [" 
+        << t_.at<double>(0) << ", " << t_.at<double>(1) << ", " << t_.at<double>(2) << "]\n";
+
+    cv::Mat rvec; cv::Rodrigues(R_, rvec);
+    ofs << "  rodrigues_vector: [" 
+        << rvec.at<double>(0) << ", " << rvec.at<double>(1) << ", " << rvec.at<double>(2) << "]\n";
+
+    ofs << "metrics:\n";
+    ofs << "  rmse_px: " << metrics.rmse_pixels << "\n";
+    ofs << "  max_err_px: " << metrics.max_error_pixels << "\n";
+    ofs << "  frames_used: " << metrics.successful_frames << "\n";
+
+    ofs.close();
 }
+
