@@ -271,50 +271,52 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
     std::vector<cv::Point2f> img_pts;
     std::vector<cv::Point3f> obj_pts;
 
-    // PCA axes can be flipped (180 deg ambiguity or mirror). 
-    // We try the 4 possible orientations of the LiDAR grid for the first frame 
-    // to find the one that matches the camera image.
-    double min_error = 1e10;
-    int best_orientation = 0;
+    for (size_t f = 0; f < all_img.size(); ++f) {
+        double min_frame_error = 1e10;
+        int best_f_orient = 0;
+        std::vector<cv::Point3f> best_f_obj;
 
-    for (int orient = 0; orient < 4; ++orient) {
-        std::vector<cv::Point2f> test_img = all_img[0];
-        std::vector<cv::Point3f> test_obj;
-        
-        // Orientations: 0: normal, 1: flip X, 2: flip Y, 3: flip both
-        for (int i = 0; i < config_.board_height; ++i) {
-            for (int j = 0; j < config_.board_width; ++j) {
-                int jj = (orient & 1) ? (config_.board_width - 1 - j) : j;
-                int ii = (orient & 2) ? (config_.board_height - 1 - i) : i;
-                const auto& p = all_lidar[0][ii * config_.board_width + jj];
-                test_obj.push_back(cv::Point3f(p.x, p.y, p.z));
+        // Try 4 orientations for EACH frame to handle PCA flips
+        for (int orient = 0; orient < 4; ++orient) {
+            std::vector<cv::Point3f> test_obj;
+            for (int i = 0; i < config_.board_height; ++i) {
+                for (int j = 0; j < config_.board_width; ++j) {
+                    int jj = (orient & 1) ? (config_.board_width - 1 - j) : j;
+                    int ii = (orient & 2) ? (config_.board_height - 1 - i) : i;
+                    const auto& p = all_lidar[f][ii * config_.board_width + jj];
+                    test_obj.push_back(cv::Point3f(p.x, p.y, p.z));
+                }
+            }
+
+            cv::Mat r, t;
+            if (cv::solvePnP(test_obj, all_img[f], config_.K, config_.D, r, t)) {
+                std::vector<cv::Point2f> projected;
+                cv::projectPoints(test_obj, r, t, config_.K, config_.D, projected);
+                double err = 0;
+                for (size_t k = 0; k < projected.size(); ++k) err += cv::norm(projected[k] - all_img[f][k]);
+                err /= projected.size();
+                if (err < min_frame_error) {
+                    min_frame_error = err;
+                    best_f_orient = orient;
+                    best_f_obj = test_obj;
+                }
             }
         }
 
-        cv::Mat r, t;
-        if (cv::solvePnP(test_obj, test_img, config_.K, config_.D, r, t)) {
-            std::vector<cv::Point2f> projected;
-            cv::projectPoints(test_obj, r, t, config_.K, config_.D, projected);
-            double err = 0;
-            for(size_t k=0; k<projected.size(); ++k) err += cv::norm(projected[k] - test_img[k]);
-            if (err < min_error) {
-                min_error = err;
-                best_orientation = orient;
-            }
+        if (min_frame_error < 50.0) { // Reasonable threshold for initial PnP
+            img_pts.insert(img_pts.end(), all_img[f].begin(), all_img[f].end());
+            obj_pts.insert(obj_pts.end(), best_f_obj.begin(), best_f_obj.end());
+            std::cout << "[INFO] Frame " << f << " matched with orientation " << best_f_orient 
+                      << " (Initial Error: " << min_frame_error << " px)" << std::endl;
+        } else {
+            std::cout << "[WARN] Frame " << f << " discarded due to high initial error: " 
+                      << min_frame_error << " px" << std::endl;
         }
     }
 
-    // Now populate all points with the best orientation
-    for(size_t f=0; f<all_img.size(); ++f) {
-        for (int i = 0; i < config_.board_height; ++i) {
-            for (int j = 0; j < config_.board_width; ++j) {
-                int jj = (best_orientation & 1) ? (config_.board_width - 1 - j) : j;
-                int ii = (best_orientation & 2) ? (config_.board_height - 1 - i) : i;
-                img_pts.push_back(all_img[f][i * config_.board_width + j]);
-                const auto& p = all_lidar[f][ii * config_.board_width + jj];
-                obj_pts.push_back(cv::Point3f(p.x, p.y, p.z));
-            }
-        }
+    if (img_pts.empty()) {
+        std::cout << "[ERROR] No frames passed initial PnP verification!" << std::endl;
+        return;
     }
 
     cv::Mat rvec, tvec;
