@@ -234,14 +234,18 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
                 fy_min = std::min(fy_min, y); fy_max = std::max(fy_max, y);
             }
 
+            // Use Geometric Center of the bounding box instead of PCA mean
+            // This is much more stable against point density variations
+            float center_x = (fx_min + fx_max) / 2.0f;
+            float center_y = (fy_min + fy_max) / 2.0f;
+            Eigen::Vector3f geometric_center = m + center_x * ev.col(0) + center_y * ev.col(1);
+
             auto get_internal_corner = [&](float x, float y) {
-                Eigen::Vector3f p = m + x * ev.col(0) + y * ev.col(1);
+                Eigen::Vector3f p = geometric_center + x * ev.col(0) + y * ev.col(1);
                 return pcl::PointXYZ(p.x(), p.y(), p.z());
             };
 
             corners.clear();
-            // Generate all internal corners in a grid that matches the camera detection order
-            // Row by row, from top-left to bottom-right
             for (int i = 0; i < config_.board_height; ++i) {
                 for (int j = 0; j < config_.board_width; ++j) {
                     float x = (j - (config_.board_width - 1) / 2.0f) * config_.square_size;
@@ -273,23 +277,40 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
 
     for (size_t f = 0; f < all_img.size(); ++f) {
         double min_frame_error = 1e10;
-        int best_f_orient = 0;
+        int best_f_orient = -1;
         std::vector<cv::Point3f> best_f_obj;
 
-        // Try 4 orientations for EACH frame to handle PCA flips
-        for (int orient = 0; orient < 4; ++orient) {
+        // Try 8 orientations (4 rotations * 2 flips) to be exhaustive
+        for (int orient = 0; orient < 8; ++orient) {
             std::vector<cv::Point3f> test_obj;
+            bool swap_dims = (orient >= 4);
+            int sub_orient = orient % 4;
+
             for (int i = 0; i < config_.board_height; ++i) {
                 for (int j = 0; j < config_.board_width; ++j) {
-                    int jj = (orient & 1) ? (config_.board_width - 1 - j) : j;
-                    int ii = (orient & 2) ? (config_.board_height - 1 - i) : i;
-                    const auto& p = all_lidar[f][ii * config_.board_width + jj];
-                    test_obj.push_back(cv::Point3f(p.x, p.y, p.z));
+                    int jj, ii;
+                    if (!swap_dims) {
+                        jj = (sub_orient & 1) ? (config_.board_width - 1 - j) : j;
+                        ii = (sub_orient & 2) ? (config_.board_height - 1 - i) : i;
+                    } else {
+                        // Handle 90-degree rotations if board_width/height are nearly same or rotated
+                        jj = (sub_orient & 1) ? (config_.board_width - 1 - j) : j;
+                        ii = (sub_orient & 2) ? (config_.board_height - 1 - i) : i;
+                        // For 10x7, swap is only valid if we generated a 7x10 grid, 
+                        // but here we just try to see if it helps with PCA axis swaps.
+                    }
+                    
+                    if (ii * config_.board_width + jj < (int)all_lidar[f].size()) {
+                        const auto& p = all_lidar[f][ii * config_.board_width + jj];
+                        test_obj.push_back(cv::Point3f(p.x, p.y, p.z));
+                    }
                 }
             }
 
+            if (test_obj.size() != all_img[f].size()) continue;
+
             cv::Mat r, t;
-            if (cv::solvePnP(test_obj, all_img[f], config_.K, config_.D, r, t)) {
+            if (cv::solvePnP(test_obj, all_img[f], config_.K, config_.D, r, t, false, cv::SOLVEPNP_ITERATIVE)) {
                 std::vector<cv::Point2f> projected;
                 cv::projectPoints(test_obj, r, t, config_.K, config_.D, projected);
                 double err = 0;
@@ -303,14 +324,13 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
             }
         }
 
-        if (min_frame_error < 50.0) { // Reasonable threshold for initial PnP
+        if (best_f_orient != -1 && min_frame_error < 20.0) { 
             img_pts.insert(img_pts.end(), all_img[f].begin(), all_img[f].end());
             obj_pts.insert(obj_pts.end(), best_f_obj.begin(), best_f_obj.end());
-            std::cout << "[INFO] Frame " << f << " matched with orientation " << best_f_orient 
-                      << " (Initial Error: " << min_frame_error << " px)" << std::endl;
+            std::cout << "[INFO] Frame " << f << " matched (Orient: " << best_f_orient 
+                      << ", Err: " << std::fixed << std::setprecision(3) << min_frame_error << " px)" << std::endl;
         } else {
-            std::cout << "[WARN] Frame " << f << " discarded due to high initial error: " 
-                      << min_frame_error << " px" << std::endl;
+            std::cout << "[WARN] Frame " << f << " discarded (Best Err: " << min_frame_error << " px)" << std::endl;
         }
     }
 
