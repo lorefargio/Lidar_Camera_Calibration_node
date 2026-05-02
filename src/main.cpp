@@ -99,7 +99,7 @@ private:
         RCLCPP_INFO(this->get_logger(), "Starting Batch Calibration from: %s", dir.c_str());
         
         std::vector<std::vector<cv::Point2f>> all_img_pts;
-        std::vector<std::vector<pcl::PointXYZ>> all_pc_pts;
+        std::vector<LidarBoard> all_lidar_boards;
 
         for (const auto& entry : fs::directory_iterator(dir)) {
             if (entry.path().extension() == ".png") {
@@ -109,35 +109,30 @@ private:
                 if (fs::exists(pcd_path)) {
                     cv::Mat img = cv::imread(entry.path().string());
                     pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>);
-                    if (pcl::io::loadPCDFile(pcd_path, *cloud) == -1) {
-                        RCLCPP_ERROR(this->get_logger(), "Failed to load PCD: %s", pcd_path.c_str());
-                        continue;
-                    }
-                    RCLCPP_DEBUG(this->get_logger(), "Loaded PCD: %s (%zu points)", pcd_path.c_str(), cloud->size());
+                    if (pcl::io::loadPCDFile(pcd_path, *cloud) == -1) continue;
 
                     std::vector<cv::Point2f> img_corners;
-                    std::vector<pcl::PointXYZ> pc_corners;
-
                     std::string prefix = save_debug_data_ ? base_name : "";
+                    
                     bool img_ok = calibrator_->extractImageCorners(img, img_corners, prefix);
-                    bool pc_ok = calibrator_->extractLidarCorners(cloud, pc_corners, prefix);
+                    LidarBoard board = calibrator_->extractLidarBoard(cloud, prefix);
 
-                    if (img_ok && pc_ok) {
+                    if (img_ok && board.found) {
                         all_img_pts.push_back(img_corners);
-                        all_pc_pts.push_back(pc_corners);
+                        all_lidar_boards.push_back(board);
                         RCLCPP_INFO(this->get_logger(), "[OK] Processed pair: %s", base_name.c_str());
                     } else {
-                        RCLCPP_WARN(this->get_logger(), "[SKIP] Could not detect board in: %s (Img: %s, PC: %s)", 
-                                   base_name.c_str(), img_ok ? "OK" : "FAIL", pc_ok ? "OK" : "FAIL");
+                        RCLCPP_WARN(this->get_logger(), "[SKIP] %s (Img: %s, PC: %s)", 
+                                   base_name.c_str(), img_ok ? "OK" : "FAIL", board.found ? "OK" : "FAIL");
                     }
                 }
             }
         }
 
         if (all_img_pts.size() >= 5) {
-            calibrator_->solveExtrinsics(all_img_pts, all_pc_pts);
+            calibrator_->solveExtrinsics(all_img_pts, all_lidar_boards);
             calibrator_->saveResults("calibration_results.yaml");
-            auto metrics = calibrator_->computeMetrics(all_img_pts, all_pc_pts);
+            auto metrics = calibrator_->computeMetrics(all_img_pts, all_lidar_boards);
             RCLCPP_INFO(this->get_logger(), "Calibration Successful! RMSE: %.3f px", metrics.rmse_pixels);
         } else {
             RCLCPP_ERROR(this->get_logger(), "Insufficient valid frames (Found %zu, need 5+)", all_img_pts.size());

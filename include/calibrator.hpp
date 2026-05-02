@@ -14,6 +14,14 @@
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
 
+struct LidarBoard {
+    std::vector<pcl::PointXYZ> internal_corners;
+    Eigen::Vector3f center;
+    Eigen::Vector3f ex;
+    Eigen::Vector3f ey;
+    bool found = false;
+};
+
 struct CalibrationConfig {
     int board_width;
     int board_height;
@@ -25,7 +33,6 @@ struct CalibrationConfig {
     int max_cluster_size;
     float intensity_threshold; 
     
-    // LiDAR ROI
     double roi_x_min, roi_x_max;
     double roi_y_min, roi_y_max;
     double roi_z_min, roi_z_max;
@@ -50,14 +57,12 @@ struct ReprojectionCost {
           fx_(K.at<double>(0,0)), fy_(K.at<double>(1,1)), 
           cx_(K.at<double>(0,2)), cy_(K.at<double>(1,2)),
           ex_(ex), ey_(ey) {
-        
         for(int i=0; i<8; ++i) d_[i] = (i < D.total()) ? D.at<double>(i) : 0.0;
     }
 
     template <typename T>
     bool operator()(const T* const camera_rotation, const T* const camera_translation, 
                     const T* const frame_params, T* residuals) const {
-        // frame_params: [dx, dy, da] where da is rotation around normal
         T dx = frame_params[0];
         T dy = frame_params[1];
         T da = frame_params[2];
@@ -108,15 +113,15 @@ public:
     Calibrator(const CalibrationConfig& config);
     
     bool extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners, const std::string& debug_prefix = "");
-    bool extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, std::vector<pcl::PointXYZ>& corners, const std::string& debug_prefix = "");
+    LidarBoard extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, const std::string& debug_prefix = "");
     
     void solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_image_points,
-                        const std::vector<std::vector<pcl::PointXYZ>>& all_lidar_points);
+                        const std::vector<LidarBoard>& all_lidar_boards);
                         
     void projectPoints(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image);
     void updateIntrinsics(const cv::Mat& K) { config_.K = K; }
     CalibrationMetrics computeMetrics(const std::vector<std::vector<cv::Point2f>>& image_points,
-                                    const std::vector<std::vector<pcl::PointXYZ>>& lidar_points);
+                                    const std::vector<LidarBoard>& all_lidar_boards);
     void saveResults(const std::string& file_path);
 
 private:
@@ -124,9 +129,7 @@ private:
     cv::Mat R_, t_;
     double rotation_aa_[3]; 
     double translation_[3];
-    std::vector<std::array<double, 3>> frame_params_; // dx, dy, da
-    std::vector<std::pair<Eigen::Vector3f, Eigen::Vector3f>> frame_bases_;
-    std::vector<Eigen::Vector3f> frame_centers_;
+    std::vector<std::array<double, 3>> frame_params_; 
 };
 
 #endif
