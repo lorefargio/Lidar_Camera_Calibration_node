@@ -18,7 +18,7 @@ struct OffsetRegularization {
         residuals[0] = T(weight_) * params[0]; // dx
         residuals[1] = T(weight_) * params[1]; // dy
         residuals[2] = T(weight_) * params[2]; // dz
-        residuals[3] = T(weight_) * params[3] * T(5.0); // da
+        residuals[3] = T(weight_ * 5.0) * params[3]; // da
         return true;
     }
     double weight_;
@@ -67,7 +67,7 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         }
     }
 
-    if (processed->size() < 10) return board;
+    if (processed->size() < 20) return board;
 
     pcl::search::KdTree<pcl::PointXYZI>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZI>);
     tree->setInputCloud(processed);
@@ -93,7 +93,7 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         seg.setOptimizeCoefficients(true);
         seg.setModelType(pcl::SACMODEL_PLANE);
         seg.setMethodType(pcl::SAC_RANSAC);
-        seg.setDistanceThreshold(0.02);
+        seg.setDistanceThreshold(0.03);
         seg.setInputCloud(cluster);
         seg.segment(*inliers, *coeffs);
         
@@ -129,8 +129,7 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
 
         if (w < h) { std::swap(w, h); std::swap(ex, ey); }
 
-        // TIGHTER TOLERANCE (20%) to avoid wrong clusters
-        if (std::abs(w - target_w) < target_w * 0.20 && std::abs(h - target_h) < target_h * 0.20) {
+        if (std::abs(w - target_w) < target_w * 0.35 && std::abs(h - target_h) < target_h * 0.35) {
             board.found = true;
             board.ex = ex; board.ey = ey; board.normal = normal; board.center = center;
             
@@ -151,14 +150,13 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
 
 void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_img,
                                const std::vector<LidarBoard>& all_lidar) {
-    if (all_img.empty()) return;
+    if (all_img.empty() || all_img.size() != all_lidar.size()) return;
 
     std::vector<cv::Mat> rvecs, tvecs;
-    std::vector<int> frame_orients;
     std::vector<size_t> candidate_indices;
     std::map<int, int> orient_counts;
 
-    // 1. Initial Individual PnP and consensus
+    // 1. Initial Pass: Find consensus and filter candidates
     for (size_t f = 0; f < all_img.size(); ++f) {
         double min_err = 1e10; int best_orient = -1; cv::Mat br, bt;
         for (int orient = 0; orient < 4; ++orient) {
@@ -167,8 +165,9 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
                 for (int j = 0; j < config_.board_width; ++j) {
                     int jj = (orient & 1) ? (config_.board_width - 1 - j) : j;
                     int ii = (orient & 2) ? (config_.board_height - 1 - i) : i;
-                    const auto& p = all_lidar[f].internal_corners[ii * config_.board_width + jj];
-                    test_obj.push_back(cv::Point3f(p.x, p.y, p.z));
+                    test_obj.push_back(cv::Point3f(all_lidar[f].internal_corners[ii * config_.board_width + jj].x,
+                                                   all_lidar[f].internal_corners[ii * config_.board_width + jj].y,
+                                                   all_lidar[f].internal_corners[ii * config_.board_width + jj].z));
                 }
             }
             cv::Mat r, t;
@@ -178,10 +177,9 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
                 if ((err/proj.size()) < min_err) { min_err = err/proj.size(); best_orient = orient; br = r; bt = t; }
             }
         }
-        if (best_orient != -1 && min_err < 10.0) {
+        if (best_orient != -1 && min_err < 15.0) {
             orient_counts[best_orient]++;
             rvecs.push_back(br); tvecs.push_back(bt);
-            frame_orients.push_back(best_orient);
             candidate_indices.push_back(f);
         }
     }
@@ -191,41 +189,32 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
     for(auto const& [orient, count] : orient_counts) { if(count > max_c) { max_c = count; consensus_orient_ = orient; } }
     std::cout << "[INFO] Consensus Orientation: " << consensus_orient_ << " (" << max_c << " frames)" << std::endl;
 
-    // 2. Statistical Outlier Rejection (Median filter on translations)
-    std::vector<double> txs, tys, tzs;
-    for(const auto& t : tvecs) { txs.push_back(t.at<double>(0)); tys.push_back(t.at<double>(1)); tzs.push_back(t.at<double>(2)); }
-    auto get_median = [](std::vector<double>& v) {
-        std::sort(v.begin(), v.end());
-        return v[v.size()/2];
-    };
-    double med_x = get_median(txs), med_y = get_median(tys), med_z = get_median(tzs);
-
-    std::vector<size_t> final_indices;
+    // 2. Global Consensus and Initial Guess
     std::vector<cv::Point2f> img_pts_all;
     std::vector<cv::Point3f> obj_pts_all;
+    std::vector<size_t> final_indices;
 
-    for(size_t i=0; i < candidate_indices.size(); ++i) {
+    for (size_t i = 0; i < candidate_indices.size(); ++i) {
         size_t f = candidate_indices[i];
-        if (cv::norm(tvecs[i] - (cv::Mat_<double>(3,1) << med_x, med_y, med_z)) < 0.5) { // 50cm consistency check
-            final_indices.push_back(f);
-            for (int r = 0; r < config_.board_height; ++r) {
-                for (int c = 0; c < config_.board_width; ++c) {
-                    int jj = (consensus_orient_ & 1) ? (config_.board_width - 1 - c) : c;
-                    int ii = (consensus_orient_ & 2) ? (config_.board_height - 1 - r) : r;
-                    img_pts_all.push_back(all_img[f][r * config_.board_width + c]);
-                    obj_pts_all.push_back(cv::Point3f(all_lidar[f].internal_corners[ii * config_.board_width + jj].x,
-                                                     all_lidar[f].internal_corners[ii * config_.board_width + jj].y,
-                                                     all_lidar[f].internal_corners[ii * config_.board_width + jj].z));
-                }
+        final_indices.push_back(f);
+        for (int r = 0; r < config_.board_height; ++r) {
+            for (int c = 0; c < config_.board_width; ++c) {
+                int jj = (consensus_orient_ & 1) ? (config_.board_width - 1 - c) : c;
+                int ii = (consensus_orient_ & 2) ? (config_.board_height - 1 - r) : r;
+                img_pts_all.push_back(all_img[f][r * config_.board_width + c]);
+                obj_pts_all.push_back(cv::Point3f(all_lidar[f].internal_corners[ii * config_.board_width + jj].x,
+                                                 all_lidar[f].internal_corners[ii * config_.board_width + jj].y,
+                                                 all_lidar[f].internal_corners[ii * config_.board_width + jj].z));
             }
         }
     }
 
-    if (final_indices.empty()) return;
-    cv::Mat rv, tv; cv::solvePnP(obj_pts_all, img_pts_all, config_.K, config_.D, rv, tv);
+    cv::Mat rv, tv; 
+    if (!cv::solvePnP(obj_pts_all, img_pts_all, config_.K, config_.D, rv, tv)) return;
+    rv.convertTo(rv, CV_64F); tv.convertTo(tv, CV_64F);
     for(int i=0; i<3; ++i) { rotation_aa_[i] = rv.at<double>(i); translation_[i] = tv.at<double>(i); }
 
-    // 3. Ceres Global Solve with STRONG Regularization
+    // 3. Ceres Final Optimization
     frame_params_.assign(all_img.size(), {0.0, 0.0, 0.0, 0.0});
     ceres::Problem problem;
     for (size_t f_idx : final_indices) {
@@ -245,7 +234,7 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
             }
         }
         problem.AddResidualBlock(
-            new ceres::AutoDiffCostFunction<OffsetRegularization, 4, 4>(new OffsetRegularization(500.0)),
+            new ceres::AutoDiffCostFunction<OffsetRegularization, 4, 4>(new OffsetRegularization(100.0)),
             nullptr, frame_params_[f_idx].data());
         
         for(int k=0; k<2; ++k) {
