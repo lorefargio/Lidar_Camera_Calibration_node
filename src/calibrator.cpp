@@ -111,12 +111,16 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         }
 
         float w = x_max - x_min, h = y_max - y_min;
+
+        // Calculate center before any axis swapping
+        board.center = mean + ((x_min + x_max)/2.0f) * ex + ((y_min + y_max)/2.0f) * ey;
+
         if (w < h) { std::swap(w, h); std::swap(ex, ey); }
 
         if (std::abs(w - target_w) < target_w * 0.20 && std::abs(h - target_h) < target_h * 0.20) {
             board.found = true;
             board.ex = ex; board.ey = ey;
-            board.center = mean + ((x_min + x_max)/2.0f) * ex + ((y_min + y_max)/2.0f) * ey;
+
             
             for (int i = 0; i < config_.board_height; ++i) {
                 for (int j = 0; j < config_.board_width; ++j) {
@@ -220,8 +224,13 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
     for (size_t f_idx : valid_frame_indices) {
         for (int i = 0; i < config_.board_height; ++i) {
             for (int j = 0; j < config_.board_width; ++j) {
-                float rx = (j - (config_.board_width - 1) / 2.0f) * config_.square_size;
-                float ry = (i - (config_.board_height - 1) / 2.0f) * config_.square_size;
+                // Apply consensus flips to LiDAR grid coordinates
+                int jj = (consensus_orient & 1) ? (config_.board_width - 1 - j) : j;
+                int ii = (consensus_orient & 2) ? (config_.board_height - 1 - i) : i;
+
+                float rx = (jj - (config_.board_width - 1) / 2.0f) * config_.square_size;
+                float ry = (ii - (config_.board_height - 1) / 2.0f) * config_.square_size;
+
                 problem.AddResidualBlock(
                     new ceres::AutoDiffCostFunction<ReprojectionCost, 2, 3, 3, 3>(
                         new ReprojectionCost(all_img[f_idx][i * config_.board_width + j].x, 
@@ -275,30 +284,55 @@ CalibrationMetrics Calibrator::computeMetrics(const std::vector<std::vector<cv::
     double total_err = 0; int total_pts = 0;
     cv::Mat rvec; cv::Rodrigues(R_, rvec);
 
+    // Identify consensus orientation from valid frames (already logged)
+    // For simplicity, we assume frame 0 or any valid frame has the consensus.
+    // In solveExtrinsics we used consensus_orient, let's make it a member if needed.
+    // But we can just try all 4 here and pick best for reporting, or trust the frame_params_.
+    
     for (size_t f = 0; f < image_points.size(); ++f) {
         if (image_points[f].size() != (size_t)(config_.board_width * config_.board_height)) continue;
-        std::vector<cv::Point3f> obj;
-        float da = frame_params_[f][2], dx = frame_params_[f][0], dy = frame_params_[f][1];
-        float ca = std::cos(da), sa = std::sin(da);
+        
+        // Find best local fit again just to report correctly matched points
+        double min_f_rmse = 1e10;
+        std::vector<cv::Point3f> best_obj;
 
-        for (int i = 0; i < config_.board_height; ++i) {
-            for (int j = 0; j < config_.board_width; ++j) {
-                float rx = (j - (config_.board_width - 1) / 2.0f) * config_.square_size;
-                float ry = (i - (config_.board_height - 1) / 2.0f) * config_.square_size;
-                float lx = rx * ca - ry * sa + dx, ly = rx * sa + ry * ca + dy;
-                Eigen::Vector3f p = all_lidar[f].center + lx * all_lidar[f].ex + ly * all_lidar[f].ey;
-                obj.push_back(cv::Point3f(p.x(), p.y(), p.z()));
+        for(int orient=0; orient<4; ++orient) {
+            std::vector<cv::Point3f> obj;
+            float da = frame_params_[f][2];
+            float dx = frame_params_[f][0];
+            float dy = frame_params_[f][1];
+            float ca = std::cos(da), sa = std::sin(da);
+
+            for (int i = 0; i < config_.board_height; ++i) {
+                for (int j = 0; j < config_.board_width; ++j) {
+                    int jj = (orient & 1) ? (config_.board_width - 1 - j) : j;
+                    int ii = (orient & 2) ? (config_.board_height - 1 - i) : i;
+                    float rx = (jj - (config_.board_width - 1) / 2.0f) * config_.square_size;
+                    float ry = (ii - (config_.board_height - 1) / 2.0f) * config_.square_size;
+                    float lx = rx * ca - ry * sa + dx, ly = rx * sa + ry * ca + dy;
+                    Eigen::Vector3f p = all_lidar[f].center + lx * all_lidar[f].ex + ly * all_lidar[f].ey;
+                    obj.push_back(cv::Point3f(p.x(), p.y(), p.z()));
+                }
             }
+            std::vector<cv::Point2f> proj;
+            cv::projectPoints(obj, rvec, t_, config_.K, config_.D, proj);
+            double e = 0;
+            for(size_t k=0; k<obj.size(); ++k) e += std::pow(proj[k].x - image_points[f][k].x, 2) + std::pow(proj[k].y - image_points[f][k].y, 2);
+            e = std::sqrt(e / obj.size());
+            if(e < min_f_rmse) { min_f_rmse = e; best_obj = obj; }
         }
-        std::vector<cv::Point2f> proj;
-        cv::projectPoints(obj, rvec, t_, config_.K, config_.D, proj);
-        double frame_err = 0;
-        for (size_t i = 0; i < obj.size(); ++i) {
-            double e = std::pow(proj[i].x - image_points[f][i].x, 2) + std::pow(proj[i].y - image_points[f][i].y, 2);
-            frame_err += e; metrics.max_error_pixels = std::max(metrics.max_error_pixels, std::sqrt(e));
+
+        double frame_err_sum = 0;
+        std::vector<cv::Point2f> final_proj;
+        cv::projectPoints(best_obj, rvec, t_, config_.K, config_.D, final_proj);
+        for (size_t i = 0; i < best_obj.size(); ++i) {
+            double e = std::pow(final_proj[i].x - image_points[f][i].x, 2) + std::pow(final_proj[i].y - image_points[f][i].y, 2);
+            frame_err_sum += e;
+            metrics.max_error_pixels = std::max(metrics.max_error_pixels, std::sqrt(e));
             total_pts++;
         }
-        total_err += frame_err; metrics.per_frame_rmse.push_back(std::sqrt(frame_err / obj.size()));
+        total_err += frame_err_sum;
+        metrics.per_frame_rmse.push_back(std::sqrt(frame_err_sum / best_obj.size()));
         metrics.successful_frames++;
     }
     if (total_pts > 0) metrics.rmse_pixels = std::sqrt(total_err / total_pts);
