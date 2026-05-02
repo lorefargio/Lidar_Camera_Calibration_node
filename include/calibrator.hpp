@@ -42,10 +42,11 @@ struct CalibrationMetrics {
 };
 
 struct ReprojectionCost {
-    ReprojectionCost(double u, double v, double x, double y, double z, 
+    ReprojectionCost(double u, double v, float rel_x, float rel_y, 
+                     const Eigen::Vector3f& center,
                      const cv::Mat& K, const cv::Mat& D,
                      const Eigen::Vector3f& ex, const Eigen::Vector3f& ey)
-        : u_(u), v_(v), x_(x), y_(y), z_(z), 
+        : u_(u), v_(v), rel_x_(rel_x), rel_y_(rel_y), center_(center),
           fx_(K.at<double>(0,0)), fy_(K.at<double>(1,1)), 
           cx_(K.at<double>(0,2)), cy_(K.at<double>(1,2)),
           ex_(ex), ey_(ey) {
@@ -55,12 +56,22 @@ struct ReprojectionCost {
 
     template <typename T>
     bool operator()(const T* const camera_rotation, const T* const camera_translation, 
-                    const T* const frame_offset, T* residuals) const {
-        // Point in LiDAR frame: P = P_base + dx*ex + dy*ey
+                    const T* const frame_params, T* residuals) const {
+        // frame_params: [dx, dy, da] where da is rotation around normal
+        T dx = frame_params[0];
+        T dy = frame_params[1];
+        T da = frame_params[2];
+
+        T cos_a = ceres::cos(da);
+        T sin_a = ceres::sin(da);
+        
+        T lx = T(rel_x_) * cos_a - T(rel_y_) * sin_a + dx;
+        T ly = T(rel_x_) * sin_a + T(rel_y_) * cos_a + dy;
+
         T p_l[3];
-        p_l[0] = T(x_) + frame_offset[0] * T(ex_.x()) + frame_offset[1] * T(ey_.x());
-        p_l[1] = T(y_) + frame_offset[0] * T(ex_.y()) + frame_offset[1] * T(ey_.y());
-        p_l[2] = T(z_) + frame_offset[0] * T(ex_.z()) + frame_offset[1] * T(ey_.z());
+        p_l[0] = T(center_.x()) + lx * T(ex_.x()) + ly * T(ey_.x());
+        p_l[1] = T(center_.y()) + lx * T(ex_.y()) + ly * T(ey_.y());
+        p_l[2] = T(center_.z()) + lx * T(ex_.z()) + ly * T(ey_.z());
 
         T p_c[3];
         ceres::AngleAxisRotatePoint(camera_rotation, p_l, p_c);
@@ -76,18 +87,20 @@ struct ReprojectionCost {
         T r6 = r2*r4;
         T radial = (T(1.0) + T(d_[0])*r2 + T(d_[1])*r4 + T(d_[4])*r6) / 
                    (T(1.0) + T(d_[5])*r2 + T(d_[6])*r4 + T(d_[7])*r6);
-        T dx = xp * radial + T(2.0)*T(d_[2])*xp*yp + T(d_[3])*(r2 + T(2.0)*xp*xp);
-        T dy = yp * radial + T(d_[2])*(r2 + T(2.0)*yp*yp) + T(2.0)*T(d_[3])*xp*yp;
+        T dpx = xp * radial + T(2.0)*T(d_[2])*xp*yp + T(d_[3])*(r2 + T(2.0)*xp*xp);
+        T dpy = yp * radial + T(d_[2])*(r2 + T(2.0)*yp*yp) + T(2.0)*T(d_[3])*xp*yp;
 
-        residuals[0] = T(fx_) * dx + T(cx_) - T(u_);
-        residuals[1] = T(fy_) * dy + T(cy_) - T(v_);
+        residuals[0] = T(fx_) * dpx + T(cx_) - T(u_);
+        residuals[1] = T(fy_) * dpy + T(cy_) - T(v_);
         return true;
     }
 
-    double u_, v_, x_, y_, z_;
+    double u_, v_;
+    float rel_x_, rel_y_;
+    Eigen::Vector3f center_;
     double fx_, fy_, cx_, cy_;
     double d_[8];
-    Eigen::Vector3f ex_, ey_; // Plane basis vectors
+    Eigen::Vector3f ex_, ey_;
 };
 
 class Calibrator {
@@ -111,8 +124,9 @@ private:
     cv::Mat R_, t_;
     double rotation_aa_[3]; 
     double translation_[3];
-    std::vector<std::array<double, 2>> frame_offsets_;
+    std::vector<std::array<double, 3>> frame_params_; // dx, dy, da
     std::vector<std::pair<Eigen::Vector3f, Eigen::Vector3f>> frame_bases_;
+    std::vector<Eigen::Vector3f> frame_centers_;
 };
 
 #endif
