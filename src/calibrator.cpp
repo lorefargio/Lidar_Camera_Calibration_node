@@ -253,6 +253,9 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
                     corners.push_back(get_internal_corner(x, y));
                 }
             }
+
+            // Store basis vectors for this frame
+            frame_bases_.push_back({ev.col(0), ev.col(1)});
             break;
         }
     }
@@ -270,52 +273,36 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
 
 void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_img,
                                const std::vector<std::vector<pcl::PointXYZ>>& all_lidar) {
-    if (all_img.empty() || all_img[0].empty()) return;
+    if (all_img.empty() || all_img[0].empty() || frame_bases_.size() < all_img.size()) return;
 
-    std::vector<cv::Point2f> img_pts;
-    std::vector<cv::Point3f> obj_pts;
+    std::vector<cv::Point2f> img_pts_all;
+    std::vector<cv::Point3f> obj_pts_all;
+    std::vector<int> frame_indices;
+    std::vector<std::vector<cv::Point3f>> best_objs_per_frame;
 
     for (size_t f = 0; f < all_img.size(); ++f) {
         double min_frame_error = 1e10;
         int best_f_orient = -1;
         std::vector<cv::Point3f> best_f_obj;
 
-        // Try 8 orientations (4 rotations * 2 flips) to be exhaustive
-        for (int orient = 0; orient < 8; ++orient) {
+        for (int orient = 0; orient < 4; ++orient) {
             std::vector<cv::Point3f> test_obj;
-            bool swap_dims = (orient >= 4);
-            int sub_orient = orient % 4;
-
             for (int i = 0; i < config_.board_height; ++i) {
                 for (int j = 0; j < config_.board_width; ++j) {
-                    int jj, ii;
-                    if (!swap_dims) {
-                        jj = (sub_orient & 1) ? (config_.board_width - 1 - j) : j;
-                        ii = (sub_orient & 2) ? (config_.board_height - 1 - i) : i;
-                    } else {
-                        // Handle 90-degree rotations if board_width/height are nearly same or rotated
-                        jj = (sub_orient & 1) ? (config_.board_width - 1 - j) : j;
-                        ii = (sub_orient & 2) ? (config_.board_height - 1 - i) : i;
-                        // For 10x7, swap is only valid if we generated a 7x10 grid, 
-                        // but here we just try to see if it helps with PCA axis swaps.
-                    }
-                    
-                    if (ii * config_.board_width + jj < (int)all_lidar[f].size()) {
-                        const auto& p = all_lidar[f][ii * config_.board_width + jj];
-                        test_obj.push_back(cv::Point3f(p.x, p.y, p.z));
-                    }
+                    int jj = (orient & 1) ? (config_.board_width - 1 - j) : j;
+                    int ii = (orient & 2) ? (config_.board_height - 1 - i) : i;
+                    const auto& p = all_lidar[f][ii * config_.board_width + jj];
+                    test_obj.push_back(cv::Point3f(p.x, p.y, p.z));
                 }
             }
 
-            if (test_obj.size() != all_img[f].size()) continue;
-
             cv::Mat r, t;
-            if (cv::solvePnP(test_obj, all_img[f], config_.K, config_.D, r, t, false, cv::SOLVEPNP_ITERATIVE)) {
-                std::vector<cv::Point2f> projected;
-                cv::projectPoints(test_obj, r, t, config_.K, config_.D, projected);
+            if (cv::solvePnP(test_obj, all_img[f], config_.K, config_.D, r, t)) {
+                std::vector<cv::Point2f> proj;
+                cv::projectPoints(test_obj, r, t, config_.K, config_.D, proj);
                 double err = 0;
-                for (size_t k = 0; k < projected.size(); ++k) err += cv::norm(projected[k] - all_img[f][k]);
-                err /= projected.size();
+                for (size_t k = 0; k < proj.size(); ++k) err += cv::norm(proj[k] - all_img[f][k]);
+                err /= proj.size();
                 if (err < min_frame_error) {
                     min_frame_error = err;
                     best_f_orient = orient;
@@ -324,37 +311,45 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
             }
         }
 
-        if (best_f_orient != -1 && min_frame_error < 20.0) { 
-            img_pts.insert(img_pts.end(), all_img[f].begin(), all_img[f].end());
-            obj_pts.insert(obj_pts.end(), best_f_obj.begin(), best_f_obj.end());
-            std::cout << "[INFO] Frame " << f << " matched (Orient: " << best_f_orient 
-                      << ", Err: " << std::fixed << std::setprecision(3) << min_frame_error << " px)" << std::endl;
-        } else {
-            std::cout << "[WARN] Frame " << f << " discarded (Best Err: " << min_frame_error << " px)" << std::endl;
+        if (best_f_orient != -1 && min_frame_error < 20.0) {
+            best_objs_per_frame.push_back(best_f_obj);
+            img_pts_all.insert(img_pts_all.end(), all_img[f].begin(), all_img[f].end());
+            obj_pts_all.insert(obj_pts_all.end(), best_f_obj.begin(), best_f_obj.end());
+            for(size_t k=0; k<all_img[f].size(); ++k) frame_indices.push_back(f);
+            std::cout << "[INFO] Frame " << f << " matched (Orient: " << best_f_orient << ", Err: " << min_frame_error << " px)" << std::endl;
         }
     }
 
-    if (img_pts.empty()) {
-        std::cout << "[ERROR] No frames passed initial PnP verification!" << std::endl;
-        return;
+    if (best_objs_per_frame.empty()) return;
+
+    // Initial Guess from all points
+    cv::Mat rvec, tvec;
+    cv::solvePnP(obj_pts_all, img_pts_all, config_.K, config_.D, rvec, tvec);
+    for(int i=0; i<3; ++i) { rotation_aa_[i] = rvec.at<double>(i); translation_[i] = tvec.at<double>(i); }
+
+    // Ceres Refinement with per-frame local offsets (dx, dy)
+    frame_offsets_.assign(all_img.size(), {0.0, 0.0});
+    ceres::Problem problem;
+    
+    int pt_idx = 0;
+    for (size_t f = 0; f < best_objs_per_frame.size(); ++f) {
+        for (size_t i = 0; i < best_objs_per_frame[f].size(); ++i) {
+            const auto& img_pt = all_img[f][i];
+            const auto& obj_pt = best_objs_per_frame[f][i];
+            
+            problem.AddResidualBlock(
+                new ceres::AutoDiffCostFunction<ReprojectionCost, 2, 3, 3, 2>(
+                    new ReprojectionCost(img_pt.x, img_pt.y, obj_pt.x, obj_pt.y, obj_pt.z, 
+                                        config_.K, config_.D, frame_bases_[f].first, frame_bases_[f].second)),
+                new ceres::HuberLoss(1.0), rotation_aa_, translation_, frame_offsets_[f].data());
+        }
+        // Penalize large offsets to keep them centered
+        problem.SetParameterLowerBound(frame_offsets_[f].data(), 0, -0.1);
+        problem.SetParameterUpperBound(frame_offsets_[f].data(), 0, 0.1);
+        problem.SetParameterLowerBound(frame_offsets_[f].data(), 1, -0.1);
+        problem.SetParameterUpperBound(frame_offsets_[f].data(), 1, 0.1);
     }
 
-    cv::Mat rvec, tvec;
-    cv::solvePnP(obj_pts, img_pts, config_.K, config_.D, rvec, tvec);
-    for(int i=0; i<3; ++i) {
-        rotation_aa_[i] = rvec.at<double>(i);
-        translation_[i] = tvec.at<double>(i);
-    }
-    
-    // Ceres Refinement
-    ceres::Problem problem;
-    for(size_t i=0; i<img_pts.size(); ++i) {
-        problem.AddResidualBlock(
-            new ceres::AutoDiffCostFunction<ReprojectionCost, 2, 3, 3>(
-                new ReprojectionCost(img_pts[i].x, img_pts[i].y, obj_pts[i].x, obj_pts[i].y, obj_pts[i].z, config_.K, config_.D)),
-            new ceres::HuberLoss(1.0), rotation_aa_, translation_);
-    }
-    
     ceres::Solver::Options options;
     options.linear_solver_type = ceres::DENSE_SCHUR;
     options.max_num_iterations = 100;
@@ -403,7 +398,19 @@ CalibrationMetrics Calibrator::computeMetrics(const std::vector<std::vector<cv::
         if (image_points[f].size() != lidar_points[f].size()) continue;
         
         std::vector<cv::Point3f> obj_pts;
-        for(const auto& p : lidar_points[f]) obj_pts.push_back(cv::Point3f(p.x, p.y, p.z));
+        for(size_t i=0; i<lidar_points[f].size(); ++i) {
+            const auto& p = lidar_points[f][i];
+            double dx = frame_offsets_[f][0];
+            double dy = frame_offsets_[f][1];
+            const auto& ex = frame_bases_[f].first;
+            const auto& ey = frame_bases_[f].second;
+            
+            obj_pts.push_back(cv::Point3f(
+                p.x + dx * ex.x() + dy * ey.x(),
+                p.y + dx * ex.y() + dy * ey.y(),
+                p.z + dx * ex.z() + dy * ey.z()
+            ));
+        }
         
         std::vector<cv::Point2f> projected;
         cv::projectPoints(obj_pts, rvec, t_, config_.K, config_.D, projected);
