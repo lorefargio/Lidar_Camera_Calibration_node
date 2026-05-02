@@ -290,7 +290,7 @@ void Calibrator::projectPoints(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud,
         int u = (int)img[i].x, v = (int)img[i].y;
         if (u >= 0 && u < image.cols && v >= 0 && v < image.rows) {
             float d = cv::norm(P_c);
-            cv::circle(image, cv::Point(u, v), 2, cv::Scalar(0, 255-std::min(255.0, d*20), std::min(255.0, d*50)), -1);
+            cv::circle(image, cv::Point(u, v), 2, cv::Scalar(0, 255-std::min(255.0, d*20.0), std::min(255.0, d*50.0)), -1);
         }
     }
 }
