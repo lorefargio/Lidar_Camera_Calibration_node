@@ -7,8 +7,22 @@
 #include <pcl/search/kdtree.h>
 #include <filesystem>
 #include <Eigen/Dense>
+#include <numeric>
 
 namespace fs = std::filesystem;
+
+struct OffsetRegularization {
+    OffsetRegularization(double weight) : weight_(weight) {}
+    template <typename T>
+    bool operator()(const T* const params, T* residuals) const {
+        residuals[0] = T(weight_) * params[0]; // dx
+        residuals[1] = T(weight_) * params[1]; // dy
+        residuals[2] = T(weight_) * params[2]; // dz
+        residuals[3] = T(weight_) * params[3] * T(5.0); // da
+        return true;
+    }
+    double weight_;
+};
 
 Calibrator::Calibrator(const CalibrationConfig& config) : config_(config) {
     R_ = cv::Mat::eye(3, 3, CV_64F);
@@ -111,25 +125,24 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         }
 
         float w = x_max - x_min, h = y_max - y_min;
-        board.center = mean + ((x_min + x_max)/2.0f) * ex + ((y_min + y_max)/2.0f) * ey;
+        Eigen::Vector3f center = mean + ((x_min + x_max)/2.0f) * ex + ((y_min + y_max)/2.0f) * ey;
 
         if (w < h) { std::swap(w, h); std::swap(ex, ey); }
 
-        if (std::abs(w - target_w) < target_w * 0.35 && std::abs(h - target_h) < target_h * 0.35) {
+        // TIGHTER TOLERANCE (20%) to avoid wrong clusters
+        if (std::abs(w - target_w) < target_w * 0.20 && std::abs(h - target_h) < target_h * 0.20) {
             board.found = true;
-            board.ex = ex; board.ey = ey; board.normal = normal;
+            board.ex = ex; board.ey = ey; board.normal = normal; board.center = center;
             
             for (int i = 0; i < config_.board_height; ++i) {
                 for (int j = 0; j < config_.board_width; ++j) {
-                    float x = (j - (config_.board_width - 1) / 2.0f) * config_.square_size;
-                    float y = (i - (config_.board_height - 1) / 2.0f) * config_.square_size;
-                    Eigen::Vector3f p = board.center + x * ex + y * ey;
+                    float rx = (j - (config_.board_width - 1) / 2.0f) * config_.square_size;
+                    float ry = (i - (config_.board_height - 1) / 2.0f) * config_.square_size;
+                    Eigen::Vector3f p = board.center + rx * ex + ry * ey;
                     board.internal_corners.push_back(pcl::PointXYZ(p.x(), p.y(), p.z()));
                 }
             }
-            if (!debug_prefix.empty()) {
-                pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_board.pcd", *plane_cloud);
-            }
+            if (!debug_prefix.empty()) pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_board.pcd", *plane_cloud);
             return board;
         }
     }
@@ -138,20 +151,16 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
 
 void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_img,
                                const std::vector<LidarBoard>& all_lidar) {
-    if (all_img.empty() || all_img.size() != all_lidar.size()) return;
+    if (all_img.empty()) return;
 
-    std::vector<cv::Point2f> img_pts_all;
-    std::vector<cv::Point3f> obj_pts_all;
-    std::vector<size_t> valid_frame_indices;
+    std::vector<cv::Mat> rvecs, tvecs;
+    std::vector<int> frame_orients;
+    std::vector<size_t> candidate_indices;
+    std::map<int, int> orient_counts;
 
-    consensus_orient_ = -1;
-    cv::Mat r_seed, t_seed;
-
+    // 1. Initial Individual PnP and consensus
     for (size_t f = 0; f < all_img.size(); ++f) {
-        double min_err = 1e10;
-        int best_orient = -1;
-        cv::Mat br, bt;
-
+        double min_err = 1e10; int best_orient = -1; cv::Mat br, bt;
         for (int orient = 0; orient < 4; ++orient) {
             std::vector<cv::Point3f> test_obj;
             for (int i = 0; i < config_.board_height; ++i) {
@@ -164,83 +173,103 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
             }
             cv::Mat r, t;
             if (cv::solvePnP(test_obj, all_img[f], config_.K, config_.D, r, t)) {
-                std::vector<cv::Point2f> proj;
-                cv::projectPoints(test_obj, r, t, config_.K, config_.D, proj);
-                double err = 0;
-                for (size_t k = 0; k < proj.size(); ++k) err += cv::norm(proj[k] - all_img[f][k]);
-                err /= proj.size();
-                if (err < min_err) { min_err = err; best_orient = orient; br = r; bt = t; }
+                std::vector<cv::Point2f> proj; cv::projectPoints(test_obj, r, t, config_.K, config_.D, proj);
+                double err = 0; for (size_t k = 0; k < proj.size(); ++k) err += cv::norm(proj[k] - all_img[f][k]);
+                if ((err/proj.size()) < min_err) { min_err = err/proj.size(); best_orient = orient; br = r; bt = t; }
             }
         }
-
         if (best_orient != -1 && min_err < 10.0) {
-            if (consensus_orient_ == -1) { consensus_orient_ = best_orient; r_seed = br; t_seed = bt; }
-            
-            std::vector<cv::Point3f> consistent_obj;
-            for (int i = 0; i < config_.board_height; ++i) {
-                for (int j = 0; j < config_.board_width; ++j) {
-                    int jj = (consensus_orient_ & 1) ? (config_.board_width - 1 - j) : j;
-                    int ii = (consensus_orient_ & 2) ? (config_.board_height - 1 - i) : i;
-                    consistent_obj.push_back(cv::Point3f(all_lidar[f].internal_corners[ii * config_.board_width + jj].x,
-                                                       all_lidar[f].internal_corners[ii * config_.board_width + jj].y,
-                                                       all_lidar[f].internal_corners[ii * config_.board_width + jj].z));
-                }
-            }
-            img_pts_all.insert(img_pts_all.end(), all_img[f].begin(), all_img[f].end());
-            obj_pts_all.insert(obj_pts_all.end(), consistent_obj.begin(), consistent_obj.end());
-            valid_frame_indices.push_back(f);
-            std::cout << "[INFO] Frame " << f << " matched consensus orientation." << std::endl;
+            orient_counts[best_orient]++;
+            rvecs.push_back(br); tvecs.push_back(bt);
+            frame_orients.push_back(best_orient);
+            candidate_indices.push_back(f);
         }
     }
 
-    if (valid_frame_indices.empty()) return;
+    if (candidate_indices.empty()) return;
+    consensus_orient_ = 0; int max_c = -1;
+    for(auto const& [orient, count] : orient_counts) { if(count > max_c) { max_c = count; consensus_orient_ = orient; } }
+    std::cout << "[INFO] Consensus Orientation: " << consensus_orient_ << " (" << max_c << " frames)" << std::endl;
 
-    for(int i=0; i<3; ++i) { rotation_aa_[i] = r_seed.at<double>(i); translation_[i] = t_seed.at<double>(i); }
+    // 2. Statistical Outlier Rejection (Median filter on translations)
+    std::vector<double> txs, tys, tzs;
+    for(const auto& t : tvecs) { txs.push_back(t.at<double>(0)); tys.push_back(t.at<double>(1)); tzs.push_back(t.at<double>(2)); }
+    auto get_median = [](std::vector<double>& v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size()/2];
+    };
+    double med_x = get_median(txs), med_y = get_median(tys), med_z = get_median(tzs);
 
+    std::vector<size_t> final_indices;
+    std::vector<cv::Point2f> img_pts_all;
+    std::vector<cv::Point3f> obj_pts_all;
+
+    for(size_t i=0; i < candidate_indices.size(); ++i) {
+        size_t f = candidate_indices[i];
+        if (cv::norm(tvecs[i] - (cv::Mat_<double>(3,1) << med_x, med_y, med_z)) < 0.5) { // 50cm consistency check
+            final_indices.push_back(f);
+            for (int r = 0; r < config_.board_height; ++r) {
+                for (int c = 0; c < config_.board_width; ++c) {
+                    int jj = (consensus_orient_ & 1) ? (config_.board_width - 1 - c) : c;
+                    int ii = (consensus_orient_ & 2) ? (config_.board_height - 1 - r) : r;
+                    img_pts_all.push_back(all_img[f][r * config_.board_width + c]);
+                    obj_pts_all.push_back(cv::Point3f(all_lidar[f].internal_corners[ii * config_.board_width + jj].x,
+                                                     all_lidar[f].internal_corners[ii * config_.board_width + jj].y,
+                                                     all_lidar[f].internal_corners[ii * config_.board_width + jj].z));
+                }
+            }
+        }
+    }
+
+    if (final_indices.empty()) return;
+    cv::Mat rv, tv; cv::solvePnP(obj_pts_all, img_pts_all, config_.K, config_.D, rv, tv);
+    for(int i=0; i<3; ++i) { rotation_aa_[i] = rv.at<double>(i); translation_[i] = tv.at<double>(i); }
+
+    // 3. Ceres Global Solve with STRONG Regularization
     frame_params_.assign(all_img.size(), {0.0, 0.0, 0.0, 0.0});
     ceres::Problem problem;
-    for (size_t f_idx : valid_frame_indices) {
-        for (int i = 0; i < config_.board_height; ++i) {
-            for (int j = 0; j < config_.board_width; ++j) {
-                int jj = (consensus_orient_ & 1) ? (config_.board_width - 1 - j) : j;
-                int ii = (consensus_orient_ & 2) ? (config_.board_height - 1 - i) : i;
+    for (size_t f_idx : final_indices) {
+        for (int r = 0; r < config_.board_height; ++r) {
+            for (int c = 0; c < config_.board_width; ++c) {
+                int jj = (consensus_orient_ & 1) ? (config_.board_width - 1 - c) : c;
+                int ii = (consensus_orient_ & 2) ? (config_.board_height - 1 - r) : r;
                 float rx = (jj - (config_.board_width - 1) / 2.0f) * config_.square_size;
                 float ry = (ii - (config_.board_height - 1) / 2.0f) * config_.square_size;
                 problem.AddResidualBlock(
                     new ceres::AutoDiffCostFunction<ReprojectionCost, 2, 3, 3, 4>(
-                        new ReprojectionCost(all_img[f_idx][i * config_.board_width + j].x, 
-                                            all_img[f_idx][i * config_.board_width + j].y, 
+                        new ReprojectionCost(all_img[f_idx][r * config_.board_width + c].x, 
+                                            all_img[f_idx][r * config_.board_width + c].y, 
                                             rx, ry, all_lidar[f_idx].center, config_.K, config_.D, 
                                             all_lidar[f_idx].ex, all_lidar[f_idx].ey, all_lidar[f_idx].normal)),
                     new ceres::HuberLoss(1.0), rotation_aa_, translation_, frame_params_[f_idx].data());
             }
         }
-        problem.SetParameterLowerBound(frame_params_[f_idx].data(), 0, -0.3);
-        problem.SetParameterUpperBound(frame_params_[f_idx].data(), 0, 0.3);
-        problem.SetParameterLowerBound(frame_params_[f_idx].data(), 1, -0.3);
-        problem.SetParameterUpperBound(frame_params_[f_idx].data(), 1, 0.3);
+        problem.AddResidualBlock(
+            new ceres::AutoDiffCostFunction<OffsetRegularization, 4, 4>(new OffsetRegularization(500.0)),
+            nullptr, frame_params_[f_idx].data());
+        
+        for(int k=0; k<2; ++k) {
+            problem.SetParameterLowerBound(frame_params_[f_idx].data(), k, -0.25);
+            problem.SetParameterUpperBound(frame_params_[f_idx].data(), k, 0.25);
+        }
         problem.SetParameterLowerBound(frame_params_[f_idx].data(), 2, -0.1); 
         problem.SetParameterUpperBound(frame_params_[f_idx].data(), 2, 0.1);
+        problem.SetParameterLowerBound(frame_params_[f_idx].data(), 3, -0.2); 
+        problem.SetParameterUpperBound(frame_params_[f_idx].data(), 3, 0.2);
     }
 
-    ceres::Solver::Options opt;
-    opt.linear_solver_type = ceres::DENSE_SCHUR;
-    opt.max_num_iterations = 200;
-    opt.num_threads = 8;
-    ceres::Solver::Summary sum;
-    ceres::Solve(opt, &problem, &sum);
+    ceres::Solver::Options opt; opt.linear_solver_type = ceres::DENSE_SCHUR; opt.max_num_iterations = 200;
+    opt.num_threads = 8; ceres::Solver::Summary sum; ceres::Solve(opt, &problem, &sum);
 
-    cv::Mat final_rvec = (cv::Mat_<double>(3,1) << rotation_aa_[0], rotation_aa_[1], rotation_aa_[2]);
-    cv::Rodrigues(final_rvec, R_);
+    cv::Mat final_rv = (cv::Mat_<double>(3,1) << rotation_aa_[0], rotation_aa_[1], rotation_aa_[2]);
+    cv::Rodrigues(final_rv, R_);
     t_ = (cv::Mat_<double>(3,1) << translation_[0], translation_[1], translation_[2]);
 }
 
 void Calibrator::projectPoints(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image) {
     if (R_.empty() || t_.empty()) return;
-    std::vector<cv::Point3f> lidar;
-    for (const auto& pt : cloud->points) lidar.push_back(cv::Point3f(pt.x, pt.y, pt.z));
-    std::vector<cv::Point2f> img;
-    cv::Mat rvec; cv::Rodrigues(R_, rvec);
+    std::vector<cv::Point3f> lidar; for (const auto& pt : cloud->points) lidar.push_back(cv::Point3f(pt.x, pt.y, pt.z));
+    std::vector<cv::Point2f> img; cv::Mat rvec; cv::Rodrigues(R_, rvec);
     cv::projectPoints(lidar, rvec, t_, config_.K, config_.D, img);
     for (size_t i = 0; i < lidar.size(); ++i) {
         cv::Mat P_c = R_ * (cv::Mat_<double>(3, 1) << lidar[i].x, lidar[i].y, lidar[i].z) + t_;
@@ -256,20 +285,16 @@ void Calibrator::projectPoints(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud,
 CalibrationMetrics Calibrator::computeMetrics(const std::vector<std::vector<cv::Point2f>>& image_points,
                                             const std::vector<LidarBoard>& all_lidar) {
     CalibrationMetrics metrics = {0.0, 0.0, 0, {}};
-    double total_err = 0; int total_pts = 0;
-    cv::Mat rvec; cv::Rodrigues(R_, rvec);
-
+    double total_err = 0; int total_pts = 0; cv::Mat rvec; cv::Rodrigues(R_, rvec);
     for (size_t f = 0; f < image_points.size(); ++f) {
         if (image_points[f].size() != (size_t)(config_.board_width * config_.board_height)) continue;
         std::vector<cv::Point3f> obj;
         float dx = frame_params_[f][0], dy = frame_params_[f][1], dz = frame_params_[f][2], da = frame_params_[f][3];
         float ca = std::cos(da), sa = std::sin(da);
-
-        for (int i = 0; i < config_.board_height; ++i) {
-            for (int j = 0; j < config_.board_width; ++j) {
-                int jj = (consensus_orient_ & 1) ? (config_.board_width - 1 - j) : j;
-                int ii = (consensus_orient_ & 2) ? (config_.board_height - 1 - i) : i;
-
+        for (int r = 0; r < config_.board_height; ++r) {
+            for (int c = 0; c < config_.board_width; ++c) {
+                int jj = (consensus_orient_ & 1) ? (config_.board_width - 1 - c) : c;
+                int ii = (consensus_orient_ & 2) ? (config_.board_height - 1 - r) : r;
                 float rx = (jj - (config_.board_width - 1) / 2.0f) * config_.square_size;
                 float ry = (ii - (config_.board_height - 1) / 2.0f) * config_.square_size;
                 float lx = rx * ca - ry * sa + dx, ly = rx * sa + ry * ca + dy;
@@ -277,8 +302,7 @@ CalibrationMetrics Calibrator::computeMetrics(const std::vector<std::vector<cv::
                 obj.push_back(cv::Point3f(p.x(), p.y(), p.z()));
             }
         }
-        std::vector<cv::Point2f> proj;
-        cv::projectPoints(obj, rvec, t_, config_.K, config_.D, proj);
+        std::vector<cv::Point2f> proj; cv::projectPoints(obj, rvec, t_, config_.K, config_.D, proj);
         double frame_err = 0;
         for (size_t i = 0; i < obj.size(); ++i) {
             double e = std::pow(proj[i].x - image_points[f][i].x, 2) + std::pow(proj[i].y - image_points[f][i].y, 2);
@@ -295,7 +319,6 @@ CalibrationMetrics Calibrator::computeMetrics(const std::vector<std::vector<cv::
 void Calibrator::saveResults(const std::string& path) {
     cv::FileStorage fs(path, cv::FileStorage::WRITE);
     fs << "R" << R_ << "t" << t_;
-    cv::Mat rvec; cv::Rodrigues(R_, rvec);
-    fs << "euler" << rvec;
+    cv::Mat rvec; cv::Rodrigues(R_, rvec); fs << "euler" << rvec;
     fs.release();
 }
