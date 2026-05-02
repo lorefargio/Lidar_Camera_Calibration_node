@@ -25,6 +25,12 @@ public:
         this->declare_parameter("cluster_tolerance", 0.15);
         this->declare_parameter("min_cluster_size", 50);
         this->declare_parameter("max_cluster_size", 10000);
+        this->declare_parameter("roi_x_min", -2.5);
+        this->declare_parameter("roi_x_max", 2.5);
+        this->declare_parameter("roi_y_min", 0.5);
+        this->declare_parameter("roi_y_max", 5.0);
+        this->declare_parameter("roi_z_min", -1.5);
+        this->declare_parameter("roi_z_max", 2.0);
         this->declare_parameter("snapshot_dir", ""); 
         this->declare_parameter("save_debug_data", true);
 
@@ -37,6 +43,14 @@ public:
         config.cluster_tolerance = this->get_parameter("cluster_tolerance").as_double();
         config.min_cluster_size = this->get_parameter("min_cluster_size").as_int();
         config.max_cluster_size = this->get_parameter("max_cluster_size").as_int();
+        
+        config.roi_x_min = this->get_parameter("roi_x_min").as_double();
+        config.roi_x_max = this->get_parameter("roi_x_max").as_double();
+        config.roi_y_min = this->get_parameter("roi_y_min").as_double();
+        config.roi_y_max = this->get_parameter("roi_y_max").as_double();
+        config.roi_z_min = this->get_parameter("roi_z_min").as_double();
+        config.roi_z_max = this->get_parameter("roi_z_max").as_double();
+
         save_debug_data_ = this->get_parameter("save_debug_data").as_bool();
         
         // Load Camera Matrix and Distortion from params

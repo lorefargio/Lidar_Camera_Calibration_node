@@ -1,6 +1,6 @@
 lidar_camera_calibration_node:
   ros__parameters:
-    # Checkerboard settings (Internal Vertices for 11x8 squares)
+    # Checkerboard settings (Internal Vertices)
     board_width: 10
     board_height: 7
     square_size: 0.025  # 25mm
@@ -8,14 +8,22 @@ lidar_camera_calibration_node:
     board_dimension_height: 0.274 # Physical board height in meters
 
     # LiDAR Preprocessing 
-    # Hesai Pandar40P: 0-255. 
     intensity_threshold: 20.0 
     cluster_tolerance: 0.08    
     min_cluster_size: 50       
     max_cluster_size: 2000     
+    
+    # LiDAR ROI (meters)
+    roi_x_min: -2.5
+    roi_x_max: 2.5
+    roi_y_min: 0.5
+    roi_y_max: 5.0
+    roi_z_min: -1.0
+    roi_z_max: 1.5
+
     save_debug_data: true
 
-    # ZED2i specific calibration from CameraInfo
+    # ZED2i specific calibration from CameraInfo (960x540)
     camera_matrix: [997.5396118164062, 0.0, 482.9448547363281, 
                     0.0, 997.5396118164062, 261.7842712402344, 
                     0.0, 0.0, 1.0]

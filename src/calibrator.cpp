@@ -86,8 +86,10 @@ bool Calibrator::extractLidarCorners(const pcl::PointCloud<pcl::PointXYZI>::Ptr 
     pcl::PointCloud<pcl::PointXYZI>::Ptr processed_cloud(new pcl::PointCloud<pcl::PointXYZI>);
     for (const auto &pt : cloud->points) {
       if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z)) {
-        if (pt.y > 0.5 && pt.y < 5.0 && pt.x > -2.5 && pt.x < 2.5 &&
-            pt.z > -1.5 && pt.z < 2.0 && pt.intensity > config_.intensity_threshold) {
+        if (pt.y > config_.roi_y_min && pt.y < config_.roi_y_max && 
+            pt.x > config_.roi_x_min && pt.x < config_.roi_x_max &&
+            pt.z > config_.roi_z_min && pt.z < config_.roi_z_max && 
+            pt.intensity > config_.intensity_threshold) {
           processed_cloud->push_back(pt);
         }
       }
@@ -321,18 +323,23 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
         rotation_aa_[i] = rvec.at<double>(i);
         translation_[i] = tvec.at<double>(i);
     }
+    
+    // Ceres Refinement
     ceres::Problem problem;
     for(size_t i=0; i<img_pts.size(); ++i) {
         problem.AddResidualBlock(
             new ceres::AutoDiffCostFunction<ReprojectionCost, 2, 3, 3>(
-                new ReprojectionCost(img_pts[i].x, img_pts[i].y, obj_pts[i].x, obj_pts[i].y, obj_pts[i].z, config_.K)),
+                new ReprojectionCost(img_pts[i].x, img_pts[i].y, obj_pts[i].x, obj_pts[i].y, obj_pts[i].z, config_.K, config_.D)),
             new ceres::HuberLoss(1.0), rotation_aa_, translation_);
     }
+    
     ceres::Solver::Options options;
     options.linear_solver_type = ceres::DENSE_SCHUR;
     options.max_num_iterations = 100;
+    options.num_threads = 8;
     ceres::Solver::Summary summary;
     ceres::Solve(options, &problem, &summary);
+
     cv::Mat final_rvec = (cv::Mat_<double>(3,1) << rotation_aa_[0], rotation_aa_[1], rotation_aa_[2]);
     cv::Rodrigues(final_rvec, R_);
     t_ = (cv::Mat_<double>(3,1) << translation_[0], translation_[1], translation_[2]);
@@ -340,41 +347,55 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
 
 void Calibrator::projectPoints(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image) {
     if (R_.empty() || t_.empty()) return;
-    for (const auto& pt : cloud->points) {
-        cv::Mat P_l = (cv::Mat_<double>(3, 1) << pt.x, pt.y, pt.z);
+    std::vector<cv::Point3f> lidar_pts;
+    for (const auto& pt : cloud->points) lidar_pts.push_back(cv::Point3f(pt.x, pt.y, pt.z));
+    
+    std::vector<cv::Point2f> img_pts;
+    cv::Mat rvec; cv::Rodrigues(R_, rvec);
+    cv::projectPoints(lidar_pts, rvec, t_, config_.K, config_.D, img_pts);
+
+    for (size_t i = 0; i < lidar_pts.size(); ++i) {
+        cv::Mat P_l = (cv::Mat_<double>(3, 1) << lidar_pts[i].x, lidar_pts[i].y, lidar_pts[i].z);
         cv::Mat P_c = R_ * P_l + t_;
         if (P_c.at<double>(2) <= 0) continue;
-        double x = P_c.at<double>(0), y = P_c.at<double>(1), z = P_c.at<double>(2);
-        int u = static_cast<int>(config_.K.at<double>(0, 0) * x / z + config_.K.at<double>(0, 2));
-        int v = static_cast<int>(config_.K.at<double>(1, 1) * y / z + config_.K.at<double>(1, 2));
+        
+        int u = static_cast<int>(img_pts[i].x);
+        int v = static_cast<int>(img_pts[i].y);
+        
         if (u >= 0 && u < image.cols && v >= 0 && v < image.rows) {
-            float dist = std::sqrt(x*x + y*y + z*z);
-            cv::circle(image, cv::Point(u, v), 2, cv::Scalar(0, 255 - dist * 10, dist * 20), -1);
+            float dist = cv::norm(P_c);
+            cv::circle(image, cv::Point(u, v), 2, cv::Scalar(0, 255 - std::min(255.0, dist * 20.0), std::min(255.0, dist * 50.0)), -1);
         }
     }
 }
 
 CalibrationMetrics Calibrator::computeMetrics(const std::vector<std::vector<cv::Point2f>>& image_points,
                                             const std::vector<std::vector<pcl::PointXYZ>>& lidar_points) {
-    CalibrationMetrics metrics = {0.0, 0.0, 0};
+    CalibrationMetrics metrics = {0.0, 0.0, 0, {}};
     double total_sq_error = 0.0;
     int total_points = 0;
+    
+    cv::Mat rvec; cv::Rodrigues(R_, rvec);
+
     for (size_t f = 0; f < image_points.size(); ++f) {
         if (image_points[f].size() != lidar_points[f].size()) continue;
+        
+        std::vector<cv::Point3f> obj_pts;
+        for(const auto& p : lidar_points[f]) obj_pts.push_back(cv::Point3f(p.x, p.y, p.z));
+        
+        std::vector<cv::Point2f> projected;
+        cv::projectPoints(obj_pts, rvec, t_, config_.K, config_.D, projected);
+        
+        double frame_sq_error = 0.0;
         for (size_t i = 0; i < image_points[f].size(); ++i) {
-            const auto& pt_l = lidar_points[f][i];
-            const auto& pt_img = image_points[f][i];
-            cv::Mat P_l = (cv::Mat_<double>(3, 1) << pt_l.x, pt_l.y, pt_l.z);
-            cv::Mat P_c = R_ * P_l + t_;
-            double z = P_c.at<double>(2);
-            if (z <= 0) continue;
-            double u = config_.K.at<double>(0, 0) * P_c.at<double>(0) / z + config_.K.at<double>(0, 2);
-            double v = config_.K.at<double>(1, 1) * P_c.at<double>(1) / z + config_.K.at<double>(1, 2);
-            double err_sq = std::pow(u - pt_img.x, 2) + std::pow(v - pt_img.y, 2);
-            total_sq_error += err_sq;
+            double err_sq = std::pow(projected[i].x - image_points[f][i].x, 2) + 
+                          std::pow(projected[i].y - image_points[f][i].y, 2);
+            frame_sq_error += err_sq;
             metrics.max_error_pixels = std::max(metrics.max_error_pixels, std::sqrt(err_sq));
             total_points++;
         }
+        total_sq_error += frame_sq_error;
+        metrics.per_frame_rmse.push_back(std::sqrt(frame_sq_error / image_points[f].size()));
         metrics.successful_frames++;
     }
     if (total_points > 0) metrics.rmse_pixels = std::sqrt(total_sq_error / total_points);
