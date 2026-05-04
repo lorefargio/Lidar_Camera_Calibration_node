@@ -25,6 +25,30 @@ struct OffsetRegularization {
     double weight_;
 };
 
+struct HorizonConstraint {
+    HorizonConstraint(double weight) : weight_(weight) {}
+    template <typename T>
+    bool operator()(const T* const camera_rotation, T* residuals) const {
+        // camera_rotation is Angle-Axis LiDAR -> Camera
+        T R[9];
+        ceres::AngleAxisToRotationMatrix(camera_rotation, R);
+        
+        // Mechanically Level Mounting Constraint:
+        // LiDAR Z+ (Up) MUST map to Camera Y- (Up).
+        // This enforces both Zero Roll (tilt) and Zero Pitch (look up/down).
+        
+        // In column-major 3x3 R, Row 1 (Camera Y axis) is R[1], R[4], R[7].
+        // Target is [0, 0, -1] because Camera Y (Down) = -LiDAR Z (Up).
+        
+        residuals[0] = T(weight_) * (R[6] - T(0.0));  // R[1,0]: LiDAR X component of Cam Y
+        residuals[1] = T(weight_) * (R[7] - T(-1.0));  // R[1,1]: LiDAR Y component of Cam Y
+        residuals[2] = T(weight_) * (R[8] - T(0.0)); // R[1,2]: LiDAR Z component of Cam Y
+        
+        return true;
+    }
+    double weight_;
+};
+
 Calibrator::Calibrator(const CalibrationConfig& config) : config_(config) {
     R_ = cv::Mat::eye(3, 3, CV_64F);
     t_ = cv::Mat::zeros(3, 1, CV_64F);
@@ -64,7 +88,7 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         if (std::isfinite(pt.x) && pt.y > config_.roi_y_min && pt.y < config_.roi_y_max && 
             pt.x > config_.roi_x_min && pt.x < config_.roi_x_max &&
             pt.z > config_.roi_z_min && pt.z < config_.roi_z_max && 
-            pt.intensity > config_.intensity_threshold) {
+            pt.intensity > config_.intensity_segmentation_threshold) {
             processed->push_back(pt);
         }
     }
@@ -108,7 +132,7 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         extract.filter(*plane_cloud);
 
         Eigen::Vector3f normal(coeffs->values[0], coeffs->values[1], coeffs->values[2]);
-        if (normal.dot(Eigen::Vector3f::UnitY()) < 0) normal = -normal;
+        if (normal.dot(Eigen::Vector3f::UnitY()) < 0.0) normal = -normal;
 
         pcl::PCA<pcl::PointXYZI> pca;
         pca.setInputCloud(plane_cloud);
@@ -119,20 +143,55 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         Eigen::Vector3f mean = pca.getMean().head<3>();
 
         float x_min = 1e6, x_max = -1e6, y_min = 1e6, y_max = -1e6;
+        float h_x_min = 1e6, h_x_max = -1e6, h_y_min = 1e6, h_y_max = -1e6;
+        int high_count = 0;
+
         for (const auto& pt : plane_cloud->points) {
             Eigen::Vector3f p = pt.getVector3fMap() - mean;
             float x = p.dot(ex), y = p.dot(ey);
             x_min = std::min(x_min, x); x_max = std::max(x_max, x);
             y_min = std::min(y_min, y); y_max = std::max(y_max, y);
+
+            if (pt.intensity > config_.intensity_threshold) {
+                h_x_min = std::min(h_x_min, x); h_x_max = std::max(h_x_max, x);
+                h_y_min = std::min(h_y_min, y); h_y_max = std::max(h_y_max, y);
+                high_count++;
+            }
         }
 
         float w = x_max - x_min, h = y_max - y_min;
-        Eigen::Vector3f center = mean + ((x_min + x_max)/2.0f) * ex + ((y_min + y_max)/2.0f) * ey;
+        Eigen::Vector3f center;
+
+        // More robust center selection: the high-intensity pattern is more reliable than the physical board edges
+        bool refined = false;
+        if (config_.use_intensity_refinement && high_count > 20) {
+            float h_w = h_x_max - h_x_min;
+            float h_h = h_y_max - h_y_min;
+            float pattern_w = (config_.board_width - 1) * config_.square_size;
+            float pattern_h = (config_.board_height - 1) * config_.square_size;
+            
+            // The high intensity points should roughly match the internal pattern size
+            if (h_w > pattern_w * 0.7 && h_h > pattern_h * 0.7 && h_w < target_w && h_h < target_h) {
+                center = mean + ((h_x_min + h_x_max)/2.0f) * ex + ((h_y_min + h_y_max)/2.0f) * ey;
+                refined = true;
+            }
+        }
+        
+        if (!refined) {
+            center = mean + ((x_min + x_max)/2.0f) * ex + ((y_min + y_max)/2.0f) * ey;
+        }
 
         if (w < h) { std::swap(w, h); std::swap(ex, ey); }
 
-        if (std::abs(w - target_w) < target_w * 0.40 && std::abs(h - target_h) < target_h * 0.40) {
+        // Tighten tolerance: 0.40 was too loose, 0.20 is safer for a known calibration board
+        if (std::abs(w - target_w) < target_w * 0.10 && std::abs(h - target_h) < target_h * 0.10) {
             board.found = true;
+            // Ensure orientation is consistent relative to the gravity vector (Z) or LiDAR X
+            if (ex.dot(Eigen::Vector3f::UnitX()) < 0.0f) ex = -ex;
+            ey = normal.cross(ex).normalized();
+            if (ey.dot(Eigen::Vector3f::UnitZ()) < 0.0f) ey = -ey;
+            ex = ey.cross(normal).normalized();
+            
             board.ex = ex; board.ey = ey; board.normal = normal; board.center = center;
             
             for (int i = 0; i < config_.board_height; ++i) {
@@ -150,9 +209,10 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
     return board;
 }
 
-void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_img,
+bool Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_img,
                                const std::vector<LidarBoard>& all_lidar) {
-    if (all_img.empty()) return;
+    frame_params_.assign(all_img.size(), {0.0, 0.0, 0.0, 0.0});
+    if (all_img.empty()) return false;
 
     struct SnapshotResult {
         size_t f_idx;
@@ -179,12 +239,12 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
             if (cv::solvePnP(obj, all_img[f], config_.K, config_.D, r, t)) {
                 std::vector<cv::Point2f> proj; cv::projectPoints(obj, r, t, config_.K, config_.D, proj);
                 double err = 0; for (size_t k = 0; k < proj.size(); ++k) err += cv::norm(proj[k] - all_img[f][k]);
-                if ((err/proj.size()) < 10.0) results.push_back({f, orient, r, t, err/proj.size()});
+                if ((err/proj.size()) < 15.0) results.push_back({f, orient, r, t, err/proj.size()});
             }
         }
     }
 
-    if (results.empty()) return;
+    if (results.empty()) return false;
 
     // 2. Snapshot RANSAC: Find the most consistent global (R, t)
     std::mt19937 rng(42);
@@ -205,7 +265,7 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
                 // Check if this result matches the sample's pose
                 double d_rot = cv::norm(res.r - sample.r);
                 double d_trans = cv::norm(res.t - sample.t);
-                if (d_rot < 0.2 && d_trans < 0.2) {
+                if (d_rot < 0.3 && d_trans < 0.3) {
                     if (res.err < min_f_err) { min_f_err = res.err; best_f_o = res.orient; }
                 }
             }
@@ -220,7 +280,7 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
     }
 
     std::cout << "[INFO] Snapshot RANSAC: Found " << best_inliers << " consistent frames." << std::endl;
-    if (best_inliers < 3) return;
+    if (best_inliers < 3) return false;
 
     // 3. Final Ceres Solve with inliers
     std::vector<size_t> inlier_indices;
@@ -245,7 +305,6 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
     cv::Mat rv, tv; cv::solvePnP(all_obj_pts, all_img_pts, config_.K, config_.D, rv, tv);
     for(int i=0; i<3; ++i) { rotation_aa_[i] = rv.at<double>(i); translation_[i] = tv.at<double>(i); }
 
-    frame_params_.assign(all_img.size(), {0.0, 0.0, 0.0, 0.0});
     ceres::Problem problem;
     for (size_t f : inlier_indices) {
         for (int r = 0; r < config_.board_height; ++r) {
@@ -273,12 +332,22 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
         problem.SetParameterUpperBound(frame_params_[f].data(), 2, 0.15);
     }
 
+    // Add Horizon Constraint to global rotation
+    if (config_.horizon_weight > 0) {
+        problem.AddResidualBlock(
+            new ceres::AutoDiffCostFunction<HorizonConstraint, 3, 3>(
+                new HorizonConstraint(config_.horizon_weight)),
+            nullptr, rotation_aa_);
+    }
+
     ceres::Solver::Options opt; opt.linear_solver_type = ceres::DENSE_SCHUR; opt.max_num_iterations = 200;
     opt.num_threads = 8; ceres::Solver::Summary sum; ceres::Solve(opt, &problem, &sum);
 
     cv::Rodrigues(cv::Mat(3,1,CV_64F,rotation_aa_), R_);
     t_ = cv::Mat(3,1,CV_64F,translation_).clone();
+    return true;
 }
+
 
 void Calibrator::projectPoints(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image) {
     if (R_.empty() || t_.empty()) return;
@@ -312,6 +381,69 @@ void Calibrator::projectPoints(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud,
         }
     }
 }
+
+void Calibrator::projectPointsDebug(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image, double frame_rmse) {
+    if (R_.empty() || t_.empty() || !cloud || cloud->empty()) return;
+
+    // Collect ALL finite points — no ROI filter, we want the full cloud on the image
+    std::vector<cv::Point3f> lidar;
+    std::vector<float> intensities;
+    for (const auto& pt : cloud->points) {
+        if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z)) {
+            lidar.push_back(cv::Point3f(pt.x, pt.y, pt.z));
+            intensities.push_back(pt.intensity);
+        }
+    }
+    if (lidar.empty()) return;
+
+    cv::Mat rvec;
+    cv::Rodrigues(R_, rvec);
+    std::vector<cv::Point2f> img_pts;
+    cv::projectPoints(lidar, rvec, t_, config_.K, config_.D, img_pts);
+
+    // Compute depth range for normalisation (only points that project into the image)
+    float d_min = 1e6f, d_max = 0.0f;
+    for (size_t i = 0; i < lidar.size(); ++i) {
+        cv::Mat P_c = R_ * (cv::Mat_<double>(3,1) << lidar[i].x, lidar[i].y, lidar[i].z) + t_;
+        float depth = (float)P_c.at<double>(2);
+        int u = (int)img_pts[i].x, v = (int)img_pts[i].y;
+        if (depth > 0 && u >= 0 && u < image.cols && v >= 0 && v < image.rows) {
+            d_min = std::min(d_min, depth);
+            d_max = std::max(d_max, depth);
+        }
+    }
+    if (d_max <= d_min) d_max = d_min + 1.0f;
+
+    // Draw projected points with jet colormap (near=red, far=blue)
+    for (size_t i = 0; i < lidar.size(); ++i) {
+        cv::Mat P_c = R_ * (cv::Mat_<double>(3,1) << lidar[i].x, lidar[i].y, lidar[i].z) + t_;
+        if (P_c.at<double>(2) <= 0) continue;
+        int u = (int)img_pts[i].x, v = (int)img_pts[i].y;
+        if (u < 0 || u >= image.cols || v < 0 || v >= image.rows) continue;
+
+        // Normalise depth 0..1
+        float t = ((float)P_c.at<double>(2) - d_min) / (d_max - d_min);
+        t = std::max(0.0f, std::min(1.0f, t));
+
+        // Jet: 0=blue, 0.5=green, 1=red
+        int r = (int)(255 * std::max(0.0f, std::min(1.0f,  1.5f - std::abs(4.0f*t - 3.0f))));
+        int g = (int)(255 * std::max(0.0f, std::min(1.0f,  1.5f - std::abs(4.0f*t - 2.0f))));
+        int b = (int)(255 * std::max(0.0f, std::min(1.0f,  1.5f - std::abs(4.0f*t - 1.0f))));
+
+        cv::circle(image, cv::Point(u, v), 1.0, cv::Scalar(b, g, r), -1);
+    }
+
+    // Annotate with per-frame RMSE in the top-left corner
+    if (frame_rmse >= 0.0) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "RMSE: %.2f px", frame_rmse);
+        cv::putText(image, buf, cv::Point(12, 32),
+                    cv::FONT_HERSHEY_SIMPLEX, 1.0, cv::Scalar(0,0,0), 4, cv::LINE_AA);   // shadow
+        cv::putText(image, buf, cv::Point(12, 32),
+                    cv::FONT_HERSHEY_SIMPLEX, 1.0, cv::Scalar(0,255,255), 2, cv::LINE_AA); // text
+    }
+}
+
 
 CalibrationMetrics Calibrator::computeMetrics(const std::vector<std::vector<cv::Point2f>>& image_points,
                                             const std::vector<LidarBoard>& all_lidar) {

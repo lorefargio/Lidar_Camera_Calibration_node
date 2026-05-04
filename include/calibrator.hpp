@@ -33,6 +33,9 @@ struct CalibrationConfig {
     int min_cluster_size;
     int max_cluster_size;
     float intensity_threshold; 
+    float intensity_segmentation_threshold;
+    bool use_intensity_refinement;
+    double horizon_weight;
     
     double roi_x_min, roi_x_max;
     double roi_y_min, roi_y_max;
@@ -120,10 +123,11 @@ public:
     bool extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners, const std::string& debug_prefix = "");
     LidarBoard extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, const std::string& debug_prefix = "");
     
-    void solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_image_points,
+    bool solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_image_points,
                         const std::vector<LidarBoard>& all_lidar_boards);
                         
     void projectPoints(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image);
+    void projectPointsDebug(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image, double frame_rmse = -1.0);
     void updateIntrinsics(const cv::Mat& K) { config_.K = K; }
     CalibrationMetrics computeMetrics(const std::vector<std::vector<cv::Point2f>>& image_points,
                                     const std::vector<LidarBoard>& all_lidar_boards);

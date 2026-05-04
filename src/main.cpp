@@ -22,6 +22,9 @@ public:
         this->declare_parameter("board_dimension_width", 0.6);  // Physical board width in meters
         this->declare_parameter("board_dimension_height", 0.4); // Physical board height in meters
         this->declare_parameter("intensity_threshold", 10.0);
+        this->declare_parameter("intensity_segmentation_threshold", 2.0);
+        this->declare_parameter("use_intensity_refinement", true);
+        this->declare_parameter("horizon_weight", 100.0);
         this->declare_parameter("cluster_tolerance", 0.15);
         this->declare_parameter("min_cluster_size", 50);
         this->declare_parameter("max_cluster_size", 10000);
@@ -40,6 +43,9 @@ public:
         config.board_dimension_width = this->get_parameter("board_dimension_width").as_double();
         config.board_dimension_height = this->get_parameter("board_dimension_height").as_double();
         config.intensity_threshold = this->get_parameter("intensity_threshold").as_double();
+        config.intensity_segmentation_threshold = this->get_parameter("intensity_segmentation_threshold").as_double();
+        config.use_intensity_refinement = this->get_parameter("use_intensity_refinement").as_bool();
+        config.horizon_weight = this->get_parameter("horizon_weight").as_double();
         config.cluster_tolerance = this->get_parameter("cluster_tolerance").as_double();
         config.min_cluster_size = this->get_parameter("min_cluster_size").as_int();
         config.max_cluster_size = this->get_parameter("max_cluster_size").as_int();
@@ -134,26 +140,34 @@ private:
         }
 
         if (all_img_pts.size() >= 5) {
-            calibrator_->solveExtrinsics(all_img_pts, all_lidar_boards);
-            auto metrics = calibrator_->computeMetrics(all_img_pts, all_lidar_boards);
-            calibrator_->saveResults("calibration_results.yaml", metrics);
-            RCLCPP_INFO(this->get_logger(), "Calibration Successful! RMSE: %.3f px", metrics.rmse_pixels);
+            if (calibrator_->solveExtrinsics(all_img_pts, all_lidar_boards)) {
+                auto metrics = calibrator_->computeMetrics(all_img_pts, all_lidar_boards);
+                calibrator_->saveResults("calibration_results.yaml", metrics);
+                RCLCPP_INFO(this->get_logger(), "Calibration Successful! RMSE: %.3f px", metrics.rmse_pixels);
 
-            // Visual Verification: Project and save every couple of frames
-            RCLCPP_INFO(this->get_logger(), "Generating visual verification images...");
-            fs::create_directories("debug/projections");
-            for (size_t i = 0; i < valid_bases.size(); i += 2) {
-                std::string img_path = dir + "/" + valid_bases[i] + ".png";
-                std::string pcd_path = dir + "/" + valid_bases[i] + ".pcd";
+                RCLCPP_INFO(this->get_logger(), "Generating visual verification images...");
+                fs::create_directories("debug/projections");
+                for (size_t i = 0; i < valid_bases.size(); ++i) {          
+                    std::string img_path = dir + "/" + valid_bases[i] + ".png";
+                    std::string pcd_path = dir + "/" + valid_bases[i] + ".pcd";
 
-                cv::Mat img = cv::imread(img_path);
-                pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>);
-                pcl::io::loadPCDFile(pcd_path, *cloud);
+                    cv::Mat img = cv::imread(img_path);
+                    pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>);
+                    if (pcl::io::loadPCDFile(pcd_path, *cloud) == -1) {
+                        RCLCPP_WARN(this->get_logger(), "Cannot reload PCD for %s, skipping", valid_bases[i].c_str());
+                        continue;
+                    }
 
-                calibrator_->projectPoints(cloud, img);
-                std::string out_path = "debug/projections/" + valid_bases[i] + "_projected.png";
-                cv::imwrite(out_path, img);
-                RCLCPP_INFO(this->get_logger(), "Saved projection: %s", out_path.c_str());
+                    // Project full cloud (no ROI filter), annotate with per-frame RMSE
+                    double frame_rmse = metrics.per_frame_rmse.size() > i ? metrics.per_frame_rmse[i] : -1.0;
+                    calibrator_->projectPointsDebug(cloud, img, frame_rmse);
+
+                    std::string out_path = "debug/projections/" + valid_bases[i] + "_projected.png";
+                    cv::imwrite(out_path, img);
+                    RCLCPP_INFO(this->get_logger(), "Saved projection: %s (RMSE: %.2f px)", out_path.c_str(), frame_rmse);
+                }
+            } else {
+                RCLCPP_ERROR(this->get_logger(), "Extrinsic solver failed to find a consistent solution (Found < 3 inliers in RANSAC).");
             }
         } else {
             RCLCPP_ERROR(this->get_logger(), "Insufficient valid frames (Found %zu, need 5+)", all_img_pts.size());

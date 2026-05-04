@@ -8,11 +8,14 @@ lidar_camera_calibration_node:
     board_dimension_height: 0.274 # Physical board height in meters
 
     # LiDAR Preprocessing 
-    intensity_threshold: 20.0 
+    intensity_threshold: 9.0 
+    intensity_segmentation_threshold: 8.0
+    use_intensity_refinement: true
     cluster_tolerance: 0.08    
     min_cluster_size: 50       
     max_cluster_size: 2000     
-    
+    horizon_weight: 1000000.0    
+
     # LiDAR ROI (meters)
     roi_x_min: -2.5
     roi_x_max: 2.5
