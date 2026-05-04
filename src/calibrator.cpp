@@ -47,6 +47,7 @@ bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point
     }
 
     if (!debug_prefix.empty()) {
+        fs::create_directories("debug");
         cv::Mat debug_img = image.clone();
         cv::drawChessboardCorners(debug_img, board_size, corners, found);
         cv::imwrite("debug/" + debug_prefix + "_camera.png", debug_img);
@@ -281,16 +282,33 @@ void Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
 
 void Calibrator::projectPoints(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image) {
     if (R_.empty() || t_.empty()) return;
-    std::vector<cv::Point3f> lidar; for (const auto& pt : cloud->points) lidar.push_back(cv::Point3f(pt.x, pt.y, pt.z));
-    std::vector<cv::Point2f> img; cv::Mat rvec; cv::Rodrigues(R_, rvec);
-    cv::projectPoints(lidar, rvec, t_, config_.K, config_.D, img);
+    
+    std::vector<cv::Point3f> lidar; 
+    for (const auto& pt : cloud->points) {
+        if (pt.x > config_.roi_x_min && pt.x < config_.roi_x_max &&
+            pt.y > config_.roi_y_min && pt.y < config_.roi_y_max &&
+            pt.z > config_.roi_z_min && pt.z < config_.roi_z_max) {
+            lidar.push_back(cv::Point3f(pt.x, pt.y, pt.z));
+        }
+    }
+
+    if (lidar.empty()) return;
+
+    std::vector<cv::Point2f> img_pts; 
+    cv::Mat rvec; cv::Rodrigues(R_, rvec);
+    cv::projectPoints(lidar, rvec, t_, config_.K, config_.D, img_pts);
+    
     for (size_t i = 0; i < lidar.size(); ++i) {
         cv::Mat P_c = R_ * (cv::Mat_<double>(3, 1) << lidar[i].x, lidar[i].y, lidar[i].z) + t_;
         if (P_c.at<double>(2) <= 0) continue;
-        int u = (int)img[i].x, v = (int)img[i].y;
+        
+        int u = (int)img_pts[i].x, v = (int)img_pts[i].y;
         if (u >= 0 && u < image.cols && v >= 0 && v < image.rows) {
             float d = cv::norm(P_c);
-            cv::circle(image, cv::Point(u, v), 2, cv::Scalar(0, 255-std::min(255.0, d*20.0), std::min(255.0, d*50.0)), -1);
+            // Color mapping: Near (Green) -> Far (Blue)
+            int g = std::max(0, (int)(255 - d * 40));
+            int b = std::min(255, (int)(d * 40));
+            cv::circle(image, cv::Point(u, v), 2, cv::Scalar(0, g, b), -1);
         }
     }
 }

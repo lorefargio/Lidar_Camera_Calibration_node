@@ -97,15 +97,18 @@ private:
 
     void runOfflineCalibration(const std::string& dir) {
         RCLCPP_INFO(this->get_logger(), "Starting Batch Calibration from: %s", dir.c_str());
-        
+
         std::vector<std::vector<cv::Point2f>> all_img_pts;
         std::vector<LidarBoard> all_lidar_boards;
+        std::vector<std::string> valid_bases;
 
         for (const auto& entry : fs::directory_iterator(dir)) {
             if (entry.path().extension() == ".png") {
                 std::string base_name = entry.path().stem().string();
+                if (base_name.find("_projected") != std::string::npos) continue; // Skip already projected images
+
                 std::string pcd_path = entry.path().parent_path().string() + "/" + base_name + ".pcd";
-                
+
                 if (fs::exists(pcd_path)) {
                     cv::Mat img = cv::imread(entry.path().string());
                     pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>);
@@ -113,13 +116,14 @@ private:
 
                     std::vector<cv::Point2f> img_corners;
                     std::string prefix = save_debug_data_ ? base_name : "";
-                    
+
                     bool img_ok = calibrator_->extractImageCorners(img, img_corners, prefix);
                     LidarBoard board = calibrator_->extractLidarBoard(cloud, prefix);
 
                     if (img_ok && board.found) {
                         all_img_pts.push_back(img_corners);
                         all_lidar_boards.push_back(board);
+                        valid_bases.push_back(base_name);
                         RCLCPP_INFO(this->get_logger(), "[OK] Processed pair: %s", base_name.c_str());
                     } else {
                         RCLCPP_WARN(this->get_logger(), "[SKIP] %s (Img: %s, PC: %s)", 
@@ -134,8 +138,24 @@ private:
             auto metrics = calibrator_->computeMetrics(all_img_pts, all_lidar_boards);
             calibrator_->saveResults("calibration_results.yaml", metrics);
             RCLCPP_INFO(this->get_logger(), "Calibration Successful! RMSE: %.3f px", metrics.rmse_pixels);
-        }
- else {
+
+            // Visual Verification: Project and save every couple of frames
+            RCLCPP_INFO(this->get_logger(), "Generating visual verification images...");
+            fs::create_directories("debug/projections");
+            for (size_t i = 0; i < valid_bases.size(); i += 2) {
+                std::string img_path = dir + "/" + valid_bases[i] + ".png";
+                std::string pcd_path = dir + "/" + valid_bases[i] + ".pcd";
+
+                cv::Mat img = cv::imread(img_path);
+                pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>);
+                pcl::io::loadPCDFile(pcd_path, *cloud);
+
+                calibrator_->projectPoints(cloud, img);
+                std::string out_path = "debug/projections/" + valid_bases[i] + "_projected.png";
+                cv::imwrite(out_path, img);
+                RCLCPP_INFO(this->get_logger(), "Saved projection: %s", out_path.c_str());
+            }
+        } else {
             RCLCPP_ERROR(this->get_logger(), "Insufficient valid frames (Found %zu, need 5+)", all_img_pts.size());
         }
     }
