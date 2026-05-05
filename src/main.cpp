@@ -11,6 +11,12 @@
 
 namespace fs = std::filesystem;
 
+/**
+ * @class CalibrationNode
+ * @brief ROS2 Node for LiDAR-Camera calibration.
+ * 
+ * Supports both live subscription to sensor data and offline batch processing.
+ */
 class CalibrationNode : public rclcpp::Node {
 public:
     CalibrationNode() : Node("lidar_camera_calibration_node") {

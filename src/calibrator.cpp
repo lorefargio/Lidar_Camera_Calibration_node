@@ -12,6 +12,10 @@
 
 namespace fs = std::filesystem;
 
+/**
+ * @struct OffsetRegularization
+ * @brief Penalizes large deviations in per-frame board pose parameters.
+ */
 struct OffsetRegularization {
     OffsetRegularization(double weight) : weight_(weight) {}
     template <typename T>
@@ -25,6 +29,10 @@ struct OffsetRegularization {
     double weight_;
 };
 
+/**
+ * @struct HorizonConstraint
+ * @brief Ensures the LiDAR Z-axis aligns with the Camera Y-axis (downwards).
+ */
 struct HorizonConstraint {
     HorizonConstraint(double weight) : weight_(weight) {}
     template <typename T>

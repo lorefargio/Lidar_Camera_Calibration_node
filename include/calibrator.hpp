@@ -14,45 +14,74 @@
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
 
+/**
+ * @struct LidarBoard
+ * @brief Represents the detected calibration board in the LiDAR point cloud.
+ */
 struct LidarBoard {
-    std::vector<pcl::PointXYZ> internal_corners;
-    Eigen::Vector3f center;
-    Eigen::Vector3f ex;
-    Eigen::Vector3f ey;
-    Eigen::Vector3f normal;
-    bool found = false;
+    std::vector<pcl::PointXYZ> internal_corners; ///< 3D coordinates of the board's internal corners.
+    Eigen::Vector3f center;                     ///< Centroid of the board.
+    Eigen::Vector3f ex;                         ///< X-axis of the board's local coordinate system.
+    Eigen::Vector3f ey;                         ///< Y-axis of the board's local coordinate system.
+    Eigen::Vector3f normal;                     ///< Normal vector to the board plane.
+    bool found = false;                         ///< Flag indicating if the board was successfully detected.
 };
 
+/**
+ * @struct CalibrationConfig
+ * @brief Configuration parameters for the calibration process.
+ */
 struct CalibrationConfig {
-    int board_width;
-    int board_height;
-    double square_size;
-    double board_dimension_width;
-    double board_dimension_height;
-    double cluster_tolerance;
-    int min_cluster_size;
-    int max_cluster_size;
-    float intensity_threshold; 
-    float intensity_segmentation_threshold;
-    bool use_intensity_refinement;
-    double horizon_weight;
+    int board_width;                  ///< Number of internal corners in the board's width.
+    int board_height;                 ///< Number of internal corners in the board's height.
+    double square_size;               ///< Size of a single square on the chessboard in meters.
+    double board_dimension_width;      ///< Physical width of the board in meters.
+    double board_dimension_height;     ///< Physical height of the board in meters.
+    double cluster_tolerance;         ///< Euclidean clustering distance threshold.
+    int min_cluster_size;             ///< Minimum number of points for a cluster.
+    int max_cluster_size;             ///< Maximum number of points for a cluster.
+    float intensity_threshold;        ///< Intensity threshold for chessboard pattern detection.
+    float intensity_segmentation_threshold; ///< Threshold for initial point cloud filtering.
+    bool use_intensity_refinement;    ///< Enable intensity-based centroid refinement.
+    double horizon_weight;            ///< Weight for the horizon constraint in optimization.
     
-    double roi_x_min, roi_x_max;
-    double roi_y_min, roi_y_max;
-    double roi_z_min, roi_z_max;
+    double roi_x_min, roi_x_max;      ///< Region of Interest in X-axis (meters).
+    double roi_y_min, roi_y_max;      ///< Region of Interest in Y-axis (meters).
+    double roi_z_min, roi_z_max;      ///< Region of Interest in Z-axis (meters).
 
-    cv::Mat K;
-    cv::Mat D;
+    cv::Mat K;                        ///< Camera intrinsic matrix.
+    cv::Mat D;                        ///< Camera distortion coefficients.
 };
 
+/**
+ * @struct CalibrationMetrics
+ * @brief Results and quality metrics of the calibration.
+ */
 struct CalibrationMetrics {
-    double rmse_pixels;
-    double max_error_pixels;
-    int successful_frames;
-    std::vector<double> per_frame_rmse;
+    double rmse_pixels;               ///< Root Mean Square Error in pixels.
+    double max_error_pixels;          ///< Maximum reprojection error in pixels.
+    int successful_frames;            ///< Number of frames successfully used for calibration.
+    std::vector<double> per_frame_rmse; ///< RMSE for each individual frame.
 };
 
+/**
+ * @struct ReprojectionCost
+ * @brief Cost function for Ceres Solver to minimize reprojection error.
+ */
 struct ReprojectionCost {
+    /**
+     * @brief Constructor for ReprojectionCost.
+     * @param u Measured pixel x-coordinate.
+     * @param v Measured pixel y-coordinate.
+     * @param rel_x Relative x-coordinate on the board.
+     * @param rel_y Relative y-coordinate on the board.
+     * @param center Centroid of the board in LiDAR frame.
+     * @param K Camera matrix.
+     * @param D Distortion coefficients.
+     * @param ex Local X-axis of the board.
+     * @param ey Local Y-axis of the board.
+     * @param normal Normal of the board.
+     */
     ReprojectionCost(double u, double v, float rel_x, float rel_y, 
                      const Eigen::Vector3f& center,
                      const cv::Mat& K, const cv::Mat& D,
@@ -65,11 +94,12 @@ struct ReprojectionCost {
         for(int i=0; i<8; ++i) d_[i] = (i < D.total()) ? D.at<double>(i) : 0.0;
     }
 
+    /**
+     * @brief Operator () for Ceres Solver.
+     */
     template <typename T>
     bool operator()(const T* const camera_rotation, const T* const camera_translation, 
                     const T* const frame_params, T* residuals) const {
-        // frame_params: [dx, dy, dz, da] 
-        // dz is along the normal
         T dx = frame_params[0];
         T dy = frame_params[1];
         T dz = frame_params[2];
@@ -116,21 +146,79 @@ struct ReprojectionCost {
     Eigen::Vector3f ex_, ey_, normal_;
 };
 
+/**
+ * @class Calibrator
+ * @brief Handles the calibration process between LiDAR and Camera.
+ */
 class Calibrator {
 public:
+    /**
+     * @brief Constructor for Calibrator.
+     * @param config Calibration configuration.
+     */
     Calibrator(const CalibrationConfig& config);
     
+    /**
+     * @brief Extracts chessboard corners from an image.
+     * @param image Input image.
+     * @param corners Output detected corners.
+     * @param debug_prefix Prefix for debug images.
+     * @return True if corners were found.
+     */
     bool extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners, const std::string& debug_prefix = "");
+
+    /**
+     * @brief Detects the calibration board in a LiDAR point cloud.
+     * @param cloud Input point cloud.
+     * @param debug_prefix Prefix for debug files.
+     * @return LidarBoard object containing board details.
+     */
     LidarBoard extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, const std::string& debug_prefix = "");
     
+    /**
+     * @brief Solves for extrinsic parameters (R, t) using batch optimization.
+     * @param all_image_points Detected corners for all frames.
+     * @param all_lidar_boards Detected LiDAR boards for all frames.
+     * @return True if optimization succeeded.
+     */
     bool solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_image_points,
                         const std::vector<LidarBoard>& all_lidar_boards);
                         
+    /**
+     * @brief Projects LiDAR points onto an image using current extrinsics.
+     * @param cloud Input point cloud.
+     * @param image Image to draw projections on.
+     */
     void projectPoints(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image);
+
+    /**
+     * @brief Advanced projection with depth buffering and RMSE annotation.
+     * @param cloud Input point cloud.
+     * @param image Image to draw projections on.
+     * @param frame_rmse RMSE of the current frame to display.
+     */
     void projectPointsDebug(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image, double frame_rmse = -1.0);
+
+    /**
+     * @brief Updates camera intrinsics.
+     * @param K New camera matrix.
+     */
     void updateIntrinsics(const cv::Mat& K) { config_.K = K; }
+
+    /**
+     * @brief Computes calibration quality metrics.
+     * @param image_points Detected image corners.
+     * @param all_lidar_boards Detected LiDAR boards.
+     * @return CalibrationMetrics structure.
+     */
     CalibrationMetrics computeMetrics(const std::vector<std::vector<cv::Point2f>>& image_points,
                                     const std::vector<LidarBoard>& all_lidar_boards);
+
+    /**
+     * @brief Saves calibration results to a YAML file.
+     * @param file_path Destination path.
+     * @param metrics Calculated metrics.
+     */
     void saveResults(const std::string& file_path, const CalibrationMetrics& metrics);
 
 private:
