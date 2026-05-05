@@ -10,7 +10,6 @@ This README serves as a quick-start hub. For deep dives into specific topics, re
 *   [**Recording Protocol**](docs/recording_guide.md): Critical physical setup and the "Coverage Matrix" strategy for optimal data.
 *   [**Intrinsic Calibration**](docs/intrinsic_calibration.md): Step-by-step guide for calibrating the ZED2i before fusion.
 *   [**Metrics & Grading**](docs/metrics_guide.md): How to interpret RMSE and validate your results scientifically.
-*   [**Research Methodology**](docs/research_paper_plan.md): Detailed algorithm breakdown (Intensity Filtering, PCA, Ceres) for thesis/paper writing.
 
 ---
 
