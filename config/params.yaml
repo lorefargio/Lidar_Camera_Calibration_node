@@ -27,7 +27,7 @@ lidar_camera_calibration_node:
     save_debug_data: true
 
     # ZED2i specific calibration from CameraInfo (960x540)
-    camera_matrix: [997.5396118164062, 0.0, 482.9448547363281, 
-                    0.0, 997.5396118164062, 261.7842712402344, 
+    camera_matrix: [996.8521118164062, 0.0, 482.9448547363281, 
+                    0.0, 996.8521118164062, 261.7842712402344, 
                     0.0, 0.0, 1.0]
     distortion_coefficients: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]

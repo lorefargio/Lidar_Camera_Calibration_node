@@ -5,6 +5,7 @@
 #include <cv_bridge/cv_bridge.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <pcl/io/pcd_io.h>
+#include <map>
 #include <filesystem>
 #include "calibrator.hpp"
 
@@ -147,24 +148,55 @@ private:
 
                 RCLCPP_INFO(this->get_logger(), "Generating visual verification images...");
                 fs::create_directories("debug/projections");
-                for (size_t i = 0; i < valid_bases.size(); ++i) {          
-                    std::string img_path = dir + "/" + valid_bases[i] + ".png";
-                    std::string pcd_path = dir + "/" + valid_bases[i] + ".pcd";
 
-                    cv::Mat img = cv::imread(img_path);
-                    pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>);
-                    if (pcl::io::loadPCDFile(pcd_path, *cloud) == -1) {
-                        RCLCPP_WARN(this->get_logger(), "Cannot reload PCD for %s, skipping", valid_bases[i].c_str());
+                // Build a lookup: base_name -> per-frame RMSE (only for frames used in calibration)
+                std::map<std::string, double> rmse_by_name;
+                for (size_t i = 0; i < valid_bases.size(); ++i) {
+                    double r = (i < metrics.per_frame_rmse.size()) ? metrics.per_frame_rmse[i] : -1.0;
+                    rmse_by_name[valid_bases[i]] = r;
+                }
+
+                // Project ALL png/pcd pairs in the directory, not just the ones used in calibration
+                std::vector<fs::path> all_entries;
+                for (const auto& entry : fs::directory_iterator(dir))
+                    if (entry.path().extension() == ".png")
+                        all_entries.push_back(entry.path());
+                std::sort(all_entries.begin(), all_entries.end()); // deterministic order
+
+                for (const auto& png_path : all_entries) {
+                    std::string base_name = png_path.stem().string();
+                    if (base_name.find("_projected") != std::string::npos) continue;
+
+                    std::string pcd_path = png_path.parent_path().string() + "/" + base_name + ".pcd";
+                    if (!fs::exists(pcd_path)) {
+                        RCLCPP_WARN(this->get_logger(), "No PCD for %s, skipping projection", base_name.c_str());
                         continue;
                     }
 
-                    // Project full cloud (no ROI filter), annotate with per-frame RMSE
-                    double frame_rmse = metrics.per_frame_rmse.size() > i ? metrics.per_frame_rmse[i] : -1.0;
-                    calibrator_->projectPointsDebug(cloud, img, frame_rmse);
+                    cv::Mat img = cv::imread(png_path.string());
+                    if (img.empty()) {
+                        RCLCPP_WARN(this->get_logger(), "Cannot read image %s, skipping", base_name.c_str());
+                        continue;
+                    }
 
-                    std::string out_path = "debug/projections/" + valid_bases[i] + "_projected.png";
+                    pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>);
+                    if (pcl::io::loadPCDFile(pcd_path, *cloud) == -1) {
+                        RCLCPP_WARN(this->get_logger(), "Cannot read PCD %s, skipping", base_name.c_str());
+                        continue;
+                    }
+
+                    // If this frame was used in calibration, annotate with its RMSE.
+                    // If it was skipped (board not found, or not selected), show -1 = no annotation.
+                    auto it = rmse_by_name.find(base_name);
+                    double frame_rmse = (it != rmse_by_name.end()) ? it->second : -1.0;
+
+                    calibrator_->projectPointsDebug(cloud, img, frame_rmse);
+                    std::string out_path = "debug/projections/" + base_name + "_projected.png";
                     cv::imwrite(out_path, img);
-                    RCLCPP_INFO(this->get_logger(), "Saved projection: %s (RMSE: %.2f px)", out_path.c_str(), frame_rmse);
+                    RCLCPP_INFO(this->get_logger(), "Saved projection: %s%s",
+                        out_path.c_str(),
+                        frame_rmse >= 0 ? (" (calibration frame, RMSE: " + std::to_string(frame_rmse).substr(0,5) + " px)").c_str()
+                                        : " (non-calibration frame)");
                 }
             } else {
                 RCLCPP_ERROR(this->get_logger(), "Extrinsic solver failed to find a consistent solution (Found < 3 inliers in RANSAC).");

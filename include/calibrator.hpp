@@ -141,6 +141,7 @@ private:
     int consensus_orient_ = -1;
     std::vector<std::array<double, 4>> frame_params_; // dx, dy, dz, da
     std::vector<LidarBoard> all_lidar_boards_;
+    std::vector<int> best_frame_orients_;
 };
 
 #endif
