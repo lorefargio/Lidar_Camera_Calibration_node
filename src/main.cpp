@@ -19,7 +19,7 @@ namespace fs = std::filesystem;
  */
 class CalibrationNode : public rclcpp::Node {
 public:
-    CalibrationNode() : Node("lidar_camera_calibration_node") {
+    CalibrationNode() : Node("lidar_camera_calibration") {
         CalibrationConfig config;
         
         // Declare and Load Parameters
@@ -43,6 +43,13 @@ public:
         this->declare_parameter("roi_z_max", 2.0);
         this->declare_parameter("snapshot_dir", ""); 
         this->declare_parameter("save_debug_data", true);
+        this->declare_parameter("ransac_plane_distance_threshold", 0.02);
+        this->declare_parameter("ransac_plane_min_inliers", 20);
+        this->declare_parameter("ransac_pose_rotation_threshold", 0.3);
+        this->declare_parameter("ransac_pose_translation_threshold", 0.3);
+        this->declare_parameter("ransac_pose_min_inliers", 3);
+        this->declare_parameter("ransac_pose_iterations", 500);
+        this->declare_parameter("pnp_max_reprojection_error", 8.0);
 
         config.board_width = this->get_parameter("board_width").as_int();
         config.board_height = this->get_parameter("board_height").as_int();
@@ -56,6 +63,14 @@ public:
         config.cluster_tolerance = this->get_parameter("cluster_tolerance").as_double();
         config.min_cluster_size = this->get_parameter("min_cluster_size").as_int();
         config.max_cluster_size = this->get_parameter("max_cluster_size").as_int();
+        
+        config.ransac_plane_distance_threshold = this->get_parameter("ransac_plane_distance_threshold").as_double();
+        config.ransac_plane_min_inliers = this->get_parameter("ransac_plane_min_inliers").as_int();
+        config.ransac_pose_rotation_threshold = this->get_parameter("ransac_pose_rotation_threshold").as_double();
+        config.ransac_pose_translation_threshold = this->get_parameter("ransac_pose_translation_threshold").as_double();
+        config.ransac_pose_min_inliers = this->get_parameter("ransac_pose_min_inliers").as_int();
+        config.ransac_pose_iterations = this->get_parameter("ransac_pose_iterations").as_int();
+        config.pnp_max_reprojection_error = this->get_parameter("pnp_max_reprojection_error").as_double();
         
         config.roi_x_min = this->get_parameter("roi_x_min").as_double();
         config.roi_x_max = this->get_parameter("roi_x_max").as_double();
@@ -124,7 +139,7 @@ private:
 
                 if (fs::exists(pcd_path)) {
                     cv::Mat img = cv::imread(entry.path().string());
-                    pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>);
+                    auto cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
                     if (pcl::io::loadPCDFile(pcd_path, *cloud) == -1) continue;
 
                     std::vector<cv::Point2f> img_corners;
@@ -149,11 +164,19 @@ private:
         if (all_img_pts.size() >= 5) {
             if (calibrator_->solveExtrinsics(all_img_pts, all_lidar_boards)) {
                 auto metrics = calibrator_->computeMetrics(all_img_pts, all_lidar_boards);
-                calibrator_->saveResults("calibration_results.yaml", metrics);
+                try {
+                    calibrator_->saveResults("calibration_results.yaml", metrics);
+                } catch (const std::exception& e) {
+                    RCLCPP_ERROR(this->get_logger(), "Failed to save calibration results: %s", e.what());
+                }
                 RCLCPP_INFO(this->get_logger(), "Calibration Successful! RMSE: %.3f px", metrics.rmse_pixels);
 
                 RCLCPP_INFO(this->get_logger(), "Generating visual verification images...");
-                fs::create_directories("debug/projections");
+                try {
+                    fs::create_directories("debug/projections");
+                } catch (const std::exception& e) {
+                    RCLCPP_WARN(this->get_logger(), "Failed to create debug directory: %s", e.what());
+                }
 
                 // Build a lookup: base_name -> per-frame RMSE (only for frames used in calibration)
                 std::map<std::string, double> rmse_by_name;
@@ -169,6 +192,7 @@ private:
                         all_entries.push_back(entry.path());
                 std::sort(all_entries.begin(), all_entries.end()); // deterministic order
 
+                int saved_projections = 0;
                 for (const auto& png_path : all_entries) {
                     std::string base_name = png_path.stem().string();
                     if (base_name.find("_projected") != std::string::npos) continue;
@@ -185,7 +209,7 @@ private:
                         continue;
                     }
 
-                    pcl::PointCloud<pcl::PointXYZI>::Ptr cloud(new pcl::PointCloud<pcl::PointXYZI>);
+                    auto cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
                     if (pcl::io::loadPCDFile(pcd_path, *cloud) == -1) {
                         RCLCPP_WARN(this->get_logger(), "Cannot read PCD %s, skipping", base_name.c_str());
                         continue;
@@ -198,11 +222,19 @@ private:
 
                     calibrator_->projectPointsDebug(cloud, img, frame_rmse);
                     std::string out_path = "debug/projections/" + base_name + "_projected.png";
-                    cv::imwrite(out_path, img);
-                    RCLCPP_INFO(this->get_logger(), "Saved projection: %s%s",
+                    try {
+                        cv::imwrite(out_path, img);
+                        saved_projections++;
+                    } catch (const std::exception& e) {
+                        RCLCPP_WARN(this->get_logger(), "Failed to write projection image: %s", e.what());
+                    }
+                    RCLCPP_DEBUG(this->get_logger(), "Saved projection: %s%s",
                         out_path.c_str(),
                         frame_rmse >= 0 ? (" (calibration frame, RMSE: " + std::to_string(frame_rmse).substr(0,5) + " px)").c_str()
                                         : " (non-calibration frame)");
+                }
+                if (saved_projections > 0) {
+                    RCLCPP_INFO(this->get_logger(), "Successfully saved %d projection verification images to debug/projections/", saved_projections);
                 }
             } else {
                 RCLCPP_ERROR(this->get_logger(), "Extrinsic solver failed to find a consistent solution (Found < 3 inliers in RANSAC).");
@@ -213,7 +245,7 @@ private:
     }
 
     cv::Mat last_image_;
-    pcl::PointCloud<pcl::PointXYZI>::Ptr last_cloud_{new pcl::PointCloud<pcl::PointXYZI>};
+    pcl::PointCloud<pcl::PointXYZI>::Ptr last_cloud_{std::make_shared<pcl::PointCloud<pcl::PointXYZI>>()};
     bool save_debug_data_;
     std::unique_ptr<Calibrator> calibrator_;
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr img_sub_;

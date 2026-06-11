@@ -7,7 +7,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
 def generate_launch_description():
-    pkg_share = get_package_share_directory('lidar_camera_calibration_node')
+    pkg_share = get_package_share_directory('lidar_camera_calibration')
     
     # Arguments
     perform_intrinsic_cmd = DeclareLaunchArgument(
@@ -34,9 +34,9 @@ def generate_launch_description():
 
     # 2. Extrinsic Calibration Mode
     extrinsic_calibration_node = Node(
-        package='lidar_camera_calibration_node',
+        package='lidar_camera_calibration',
         executable='calibration_node',
-        name='lidar_camera_calibration_node',
+        name='lidar_camera_calibration',
         condition=UnlessCondition(LaunchConfiguration('perform_intrinsic')),
         parameters=[
             os.path.join(pkg_share, 'config', 'params.yaml'),

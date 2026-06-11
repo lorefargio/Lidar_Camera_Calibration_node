@@ -49,6 +49,14 @@ struct CalibrationConfig {
     double roi_y_min, roi_y_max;      ///< Region of Interest in Y-axis (meters).
     double roi_z_min, roi_z_max;      ///< Region of Interest in Z-axis (meters).
 
+    double ransac_plane_distance_threshold; ///< Distance threshold for PCL plane RANSAC.
+    int ransac_plane_min_inliers;          ///< Minimum number of inliers for a valid plane.
+    double ransac_pose_rotation_threshold;  ///< Rotation similarity threshold for pose RANSAC.
+    double ransac_pose_translation_threshold; ///< Translation similarity threshold for pose RANSAC.
+    int ransac_pose_min_inliers;           ///< Minimum inliers for pose RANSAC to succeed.
+    int ransac_pose_iterations;            ///< Iterations for pose RANSAC.
+    double pnp_max_reprojection_error;     ///< Maximum mean reprojection error for candidate pose.
+
     cv::Mat K;                        ///< Camera intrinsic matrix.
     cv::Mat D;                        ///< Camera distortion coefficients.
 };

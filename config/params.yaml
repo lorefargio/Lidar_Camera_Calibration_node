@@ -1,4 +1,4 @@
-lidar_camera_calibration_node:
+lidar_camera_calibration:
   ros__parameters:
     # Checkerboard settings (Internal Vertices)
     board_width: 10
@@ -31,3 +31,13 @@ lidar_camera_calibration_node:
                     0.0, 996.8521118164062, 261.7842712402344, 
                     0.0, 0.0, 1.0]
     distortion_coefficients: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    # RANSAC & Solver parameters
+    ransac_plane_distance_threshold: 0.02
+    ransac_plane_min_inliers: 20
+    ransac_pose_rotation_threshold: 0.3
+    ransac_pose_translation_threshold: 0.3
+    ransac_pose_min_inliers: 3
+    ransac_pose_iterations: 500
+    pnp_max_reprojection_error: 8.0
+

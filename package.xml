@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
-  <name>lidar_camera_calibration_node</name>
+  <name>lidar_camera_calibration</name>
   <version>1.0.0</version>
   <description>High-precision LiDAR-Camera calibration for Formula Student using Hesai Pandar40P and ZED2i.</description>
   <maintainer email="lore@todo.todo">lore</maintainer>

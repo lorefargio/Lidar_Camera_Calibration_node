@@ -12,6 +12,8 @@
 
 namespace fs = std::filesystem;
 
+namespace {
+
 /**
  * @struct OffsetRegularization
  * @brief Penalizes large deviations in per-frame board pose parameters.
@@ -56,6 +58,8 @@ struct HorizonConstraint {
     double weight_;
 };
 
+} // namespace
+
 Calibrator::Calibrator(const CalibrationConfig& config) : config_(config) {
     R_ = cv::Mat::eye(3, 3, CV_64F);
     t_ = cv::Mat::zeros(3, 1, CV_64F);
@@ -90,7 +94,7 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
     LidarBoard board;
     if (!cloud || cloud->empty()) return board;
 
-    pcl::PointCloud<pcl::PointXYZI>::Ptr processed(new pcl::PointCloud<pcl::PointXYZI>);
+    auto processed = std::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
     for (const auto &pt : cloud->points) {
         if (std::isfinite(pt.x) &&
             pt.y > config_.roi_y_min && pt.y < config_.roi_y_max &&
@@ -100,6 +104,10 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
             processed->push_back(pt);
         }
     }
+
+    RCLCPP_DEBUG(rclcpp::get_logger("lidar_camera_calibration"), 
+                 "[%s] Raw cloud: %zu points. Processed: %zu points after ROI & Intensity > %.1f", 
+                 debug_prefix.c_str(), cloud->size(), processed->size(), config_.intensity_segmentation_threshold);
 
     if (processed->size() < 20) return board;
 
@@ -114,11 +122,16 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
     ec.setInputCloud(processed);
     ec.extract(clusters);
 
+    RCLCPP_DEBUG(rclcpp::get_logger("lidar_camera_calibration"), 
+                 "[%s] Found %zu clusters using EuclideanClusterExtraction (min: %d, max: %d, tol: %.2f)", 
+                 debug_prefix.c_str(), clusters.size(), config_.min_cluster_size, config_.max_cluster_size, config_.cluster_tolerance);
+
     float target_w = std::max(config_.board_dimension_width, config_.board_dimension_height);
     float target_h = std::min(config_.board_dimension_width, config_.board_dimension_height);
 
+    int cluster_idx = 0;
     for (const auto& indices : clusters) {
-        pcl::PointCloud<pcl::PointXYZI>::Ptr cluster(new pcl::PointCloud<pcl::PointXYZI>);
+        auto cluster = std::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
         for (const auto& idx : indices.indices) cluster->push_back(processed->points[idx]);
 
         // --- Step 1: fit plane ---
@@ -128,13 +141,18 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         seg.setOptimizeCoefficients(true);
         seg.setModelType(pcl::SACMODEL_PLANE);
         seg.setMethodType(pcl::SAC_RANSAC);
-        seg.setDistanceThreshold(0.02);
+        seg.setDistanceThreshold(config_.ransac_plane_distance_threshold);
         seg.setInputCloud(cluster);
         seg.segment(*inliers, *coeffs);
 
-        if (inliers->indices.size() < 20) continue;
+        if (static_cast<int>(inliers->indices.size()) < config_.ransac_plane_min_inliers) {
+            RCLCPP_DEBUG(rclcpp::get_logger("lidar_camera_calibration"), 
+                         "[%s] Cluster %d: %zu pts -> RANSAC Plane: too few inliers (%zu)", 
+                         debug_prefix.c_str(), cluster_idx++, cluster->size(), inliers->indices.size());
+            continue;
+        }
 
-        pcl::PointCloud<pcl::PointXYZI>::Ptr plane_cloud(new pcl::PointCloud<pcl::PointXYZI>);
+        auto plane_cloud = std::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
         pcl::ExtractIndices<pcl::PointXYZI> extract;
         extract.setInputCloud(cluster);
         extract.setIndices(inliers);
@@ -171,9 +189,23 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         // --- Step 5: swap so ex=long axis, ey=short axis ---
         if (w < h) { std::swap(w, h); std::swap(ex, ey); }
 
+        RCLCPP_DEBUG(rclcpp::get_logger("lidar_camera_calibration"), 
+                     "[%s] Cluster %d: size=%zu, plane_inliers=%zu, w=%.3f (tgt=%.3f), h=%.3f (tgt=%.3f)", 
+                     debug_prefix.c_str(), cluster_idx++, cluster->size(), inliers->indices.size(), w, target_w, h, target_h);
+
         // --- Step 6: dimension check ---
-        if (std::abs(w - target_w) > target_w * 0.10) continue;
-        if (std::abs(h - target_h) > target_h * 0.10) continue;
+        if (std::abs(w - target_w) > target_w * 0.10) {
+            RCLCPP_DEBUG(rclcpp::get_logger("lidar_camera_calibration"), 
+                         "[%s] Cluster rejected on width diff: |%.3f - %.3f| = %.3f (> %.3f)", 
+                         debug_prefix.c_str(), w, target_w, std::abs(w - target_w), target_w * 0.10);
+            continue;
+        }
+        if (std::abs(h - target_h) > target_h * 0.10) {
+            RCLCPP_DEBUG(rclcpp::get_logger("lidar_camera_calibration"), 
+                         "[%s] Cluster rejected on height diff: |%.3f - %.3f| = %.3f (> %.3f)", 
+                         debug_prefix.c_str(), h, target_h, std::abs(h - target_h), target_h * 0.10);
+            continue;
+        }
 
         // --- Step 7: canonicalise orientation (must happen before center calc) ---
         // ex → LiDAR X+ (horizontal right)
@@ -251,8 +283,13 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         }
 
         if (!debug_prefix.empty()) {
-            fs::create_directories("debug");
-            pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_board.pcd", *plane_cloud);
+            try {
+                fs::create_directories("debug");
+                pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_board.pcd", *plane_cloud);
+            } catch (const std::exception& e) {
+                RCLCPP_WARN(rclcpp::get_logger("lidar_camera_calibration"),
+                            "Failed to save debug PCD: %s", e.what());
+            }
         }
 
         return board;
@@ -291,7 +328,7 @@ bool Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
             if (cv::solvePnP(obj, all_img[f], config_.K, config_.D, r, t)) {
                 std::vector<cv::Point2f> proj; cv::projectPoints(obj, r, t, config_.K, config_.D, proj);
                 double err = 0; for (size_t k = 0; k < proj.size(); ++k) err += cv::norm(proj[k] - all_img[f][k]);
-                if ((err/proj.size()) < 8.0) results.push_back({f, orient, r, t, err/proj.size()});
+                if ((err/proj.size()) < config_.pnp_max_reprojection_error) results.push_back({f, orient, r, t, err/proj.size()});
             }
         }
     }
@@ -304,7 +341,7 @@ bool Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
     cv::Mat best_R, best_T;
     std::vector<int> best_frame_orients(all_img.size(), -1);
 
-    for (int iter = 0; iter < 500; ++iter) {
+    for (int iter = 0; iter < config_.ransac_pose_iterations; ++iter) {
         std::uniform_int_distribution<int> dist(0, results.size() - 1);
         auto const& sample = results[dist(rng)];
         
@@ -317,7 +354,7 @@ bool Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
                 // Check if this result matches the sample's pose
                 double d_rot = cv::norm(res.r - sample.r);
                 double d_trans = cv::norm(res.t - sample.t);
-                if (d_rot < 0.3 && d_trans < 0.3) {
+                if (d_rot < config_.ransac_pose_rotation_threshold && d_trans < config_.ransac_pose_translation_threshold) {
                     if (res.err < min_f_err) { min_f_err = res.err; best_f_o = res.orient; }
                 }
             }
@@ -331,8 +368,8 @@ bool Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
         }
     }
 
-    std::cout << "[INFO] Snapshot RANSAC: Found " << best_inliers << " consistent frames." << std::endl;
-    if (best_inliers < 3) return false;
+    RCLCPP_INFO(rclcpp::get_logger("lidar_camera_calibration"), "Snapshot RANSAC: Found %d consistent frames.", best_inliers);
+    if (best_inliers < config_.ransac_pose_min_inliers) return false;
 
     // 3. Final Ceres Solve with inliers
     std::vector<size_t> inlier_indices;
