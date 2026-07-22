@@ -449,7 +449,8 @@ bool Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& al
 void Calibrator::projectPointsDebug(
     const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud,
     cv::Mat& image,
-    double frame_rmse)
+    double frame_rmse,
+    const LidarBoard& board)
 {
     if (R_.empty() || t_.empty() || !cloud || cloud->empty()) return;
 
@@ -466,31 +467,100 @@ void Calibrator::projectPointsDebug(
     std::vector<cv::Point2f> img_pts;
     cv::projectPoints(lidar, rvec, t_, config_.K, config_.D, img_pts);
 
-    // Precompute depth (Z in camera frame) for every point
+    // Precompute depth (Z in camera frame) variables
     const double r20 = R_.at<double>(2,0), r21 = R_.at<double>(2,1),
                  r22 = R_.at<double>(2,2), t2  = t_.at<double>(2);
 
-    // --- 2. Build depth buffer and color buffer at full image resolution ---
-    // depth_buf(v,u) = depth of the closest point that projects onto pixel (u,v)
-    // Only the closest point per pixel will be drawn.
-    const int radius = 1;  // must match the cv::circle radius below
-
-    // We work at pixel level: for each pixel store the nearest depth seen so far.
-    // Using FLT_MAX as sentinel for "no point yet".
+    // --- 2. Initialize depth buffer and color buffer ---
     cv::Mat depth_buf(image.rows, image.cols, CV_32F,
                       cv::Scalar(std::numeric_limits<float>::max()));
-    // Store the color to paint once we know which point wins each pixel.
-    // CV_8UC3 initialised to black; only painted pixels will be non-black.
     cv::Mat color_buf(image.rows, image.cols, CV_8UC3, cv::Scalar(0, 0, 0));
-    // Mask: true = this pixel has been claimed by at least one point
     cv::Mat has_point(image.rows, image.cols, CV_8U, cv::Scalar(0));
+
+    // --- 2.1 Pre-fill Z-buffer with solid Chessboard Target quad (resolves parallax occlusion shadow) ---
+    if (board.found) {
+        double w = config_.board_dimension_width;
+        double h = config_.board_dimension_height;
+        
+        Eigen::Vector3d normal_cam(
+            R_.at<double>(0,0)*board.normal.x() + R_.at<double>(0,1)*board.normal.y() + R_.at<double>(0,2)*board.normal.z(),
+            R_.at<double>(1,0)*board.normal.x() + R_.at<double>(1,1)*board.normal.y() + R_.at<double>(1,2)*board.normal.z(),
+            R_.at<double>(2,0)*board.normal.x() + R_.at<double>(2,1)*board.normal.y() + R_.at<double>(2,2)*board.normal.z()
+        );
+        Eigen::Vector3d center_cam(
+            R_.at<double>(0,0)*board.center.x() + R_.at<double>(0,1)*board.center.y() + R_.at<double>(0,2)*board.center.z() + t_.at<double>(0),
+            R_.at<double>(1,0)*board.center.x() + R_.at<double>(1,1)*board.center.y() + R_.at<double>(1,2)*board.center.z() + t_.at<double>(1),
+            R_.at<double>(2,0)*board.center.x() + R_.at<double>(2,1)*board.center.y() + R_.at<double>(2,2)*board.center.z() + t_.at<double>(2)
+        );
+        
+        double D_plane = normal_cam.dot(center_cam);
+        
+        std::vector<cv::Point3f> corners_cam_3d;
+        std::vector<std::array<double, 2>> offsets = {
+            {-w/2.0,  h/2.0}, // TL
+            { w/2.0,  h/2.0}, // TR
+            { w/2.0, -h/2.0}, // BR
+            {-w/2.0, -h/2.0}  // BL
+        };
+        for (const auto& offset : offsets) {
+            Eigen::Vector3f p_l = board.center + static_cast<float>(offset[0]) * board.ex + static_cast<float>(offset[1]) * board.ey;
+            Eigen::Vector3d p_c(
+                R_.at<double>(0,0)*p_l.x() + R_.at<double>(0,1)*p_l.y() + R_.at<double>(0,2)*p_l.z() + t_.at<double>(0),
+                R_.at<double>(1,0)*p_l.x() + R_.at<double>(1,1)*p_l.y() + R_.at<double>(1,2)*p_l.z() + t_.at<double>(1),
+                R_.at<double>(2,0)*p_l.x() + R_.at<double>(2,1)*p_l.y() + R_.at<double>(2,2)*p_l.z() + t_.at<double>(2)
+            );
+            corners_cam_3d.push_back(cv::Point3f(p_c.x(), p_c.y(), p_c.z()));
+        }
+        
+        std::vector<cv::Point2f> corners_2d;
+        cv::Mat rvec_zero = cv::Mat::zeros(3, 1, CV_64F);
+        cv::Mat tvec_zero = cv::Mat::zeros(3, 1, CV_64F);
+        cv::projectPoints(corners_cam_3d, rvec_zero, tvec_zero, config_.K, config_.D, corners_2d);
+        
+        float min_u = image.cols, max_u = 0;
+        float min_v = image.rows, max_v = 0;
+        for (const auto& pt : corners_2d) {
+            min_u = std::min(min_u, pt.x);
+            max_u = std::max(max_u, pt.x);
+            min_v = std::min(min_v, pt.y);
+            max_v = std::max(max_v, pt.y);
+        }
+        
+        int u0 = std::max(0, static_cast<int>(std::floor(min_u)));
+        int u1 = std::min(image.cols - 1, static_cast<int>(std::ceil(max_u)));
+        int v0 = std::max(0, static_cast<int>(std::floor(min_v)));
+        int v1 = std::min(image.rows - 1, static_cast<int>(std::ceil(max_v)));
+        
+        double fx = config_.K.at<double>(0,0);
+        double fy = config_.K.at<double>(1,1);
+        double cx = config_.K.at<double>(0,2);
+        double cy = config_.K.at<double>(1,2);
+        
+        for (int pv = v0; pv <= v1; ++pv) {
+            for (int pu = u0; pu <= u1; ++pu) {
+                double dist = cv::pointPolygonTest(corners_2d, cv::Point2f(pu, pv), false);
+                if (dist >= 0) {
+                    double dx = (pu - cx) / fx;
+                    double dy = (pv - cy) / fy;
+                    double denom = normal_cam[0]*dx + normal_cam[1]*dy + normal_cam[2];
+                    if (std::abs(denom) > 1e-4) {
+                        double z_plane = D_plane / denom;
+                        if (z_plane > 0.1) {
+                            // Pre-fill Z-buffer with depth + 0.05m tolerance to allow actual lidar board hits to pass
+                            depth_buf.at<float>(pv, pu) = static_cast<float>(z_plane + 0.05);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     float d_min = std::numeric_limits<float>::max(), d_max = 0.0f;
 
-    // First sub-pass: find global depth range for colormap normalisation
+    // First sub-pass: find global depth range for colormap normalization
     for (size_t i = 0; i < lidar.size(); ++i) {
         float depth = (float)(r20*lidar[i].x + r21*lidar[i].y + r22*lidar[i].z + t2);
-        if (depth <= 0.0f) continue;
+        if (depth <= 0.2f || depth > 30.0f) continue; // ignore extreme range or behind points
         int u = (int)img_pts[i].x, v = (int)img_pts[i].y;
         if (u < 0 || u >= image.cols || v < 0 || v >= image.rows) continue;
         d_min = std::min(d_min, depth);
@@ -498,43 +568,50 @@ void Calibrator::projectPointsDebug(
     }
     if (d_max <= d_min) d_max = d_min + 1.0f;
 
-    // --- 3. For every point, stamp its depth onto ALL pixels it would cover
-    //        (i.e. the disc of radius `radius` around its projected pixel).
-    //        Only update a pixel if this point is closer than what's there already.
+    // --- 3. Rasterize LiDAR points with constant size ---
+    const int radius = 1;
+
     for (size_t i = 0; i < lidar.size(); ++i) {
         float depth = (float)(r20*lidar[i].x + r21*lidar[i].y + r22*lidar[i].z + t2);
-        if (depth <= 0.0f) continue;
+        if (depth <= 0.2f || depth > 30.0f) continue;
         int u = (int)img_pts[i].x, v = (int)img_pts[i].y;
         if (u < 0 || u >= image.cols || v < 0 || v >= image.rows) continue;
 
-        // Compute this point's color once
+        // Compute color
         float t = (depth - d_min) / (d_max - d_min);
         t = std::max(0.0f, std::min(1.0f, t));
         uchar cr = (uchar)(255 * std::max(0.0f, std::min(1.0f, 1.5f - std::abs(4.0f*t - 3.0f))));
         uchar cg = (uchar)(255 * std::max(0.0f, std::min(1.0f, 1.5f - std::abs(4.0f*t - 2.0f))));
         uchar cb = (uchar)(255 * std::max(0.0f, std::min(1.0f, 1.5f - std::abs(4.0f*t - 1.0f))));
 
-        // Stamp onto every pixel in the disc — this is the key difference:
-        // we check occlusion at each individual pixel, not just the centre.
+        // Z-buffered stamping loop
         for (int dv = -radius; dv <= radius; ++dv) {
             for (int du = -radius; du <= radius; ++du) {
-                if (du*du + dv*dv > radius*radius) continue;  // circular mask
+                if (du*du + dv*dv > radius*radius) continue;
                 int pu = u + du, pv = v + dv;
                 if (pu < 0 || pu >= image.cols || pv < 0 || pv >= image.rows) continue;
                 if (depth < depth_buf.at<float>(pv, pu)) {
                     depth_buf.at<float>(pv, pu) = depth;
-                    color_buf.at<cv::Vec3b>(pv, pu) = cv::Vec3b(cb, cg, cr);  // BGR
+                    color_buf.at<cv::Vec3b>(pv, pu) = cv::Vec3b(cb, cg, cr);
                     has_point.at<uchar>(pv, pu) = 1;
                 }
             }
         }
     }
 
-    // --- 4. Composite: copy color_buf onto image only where has_point is set ---
+    // --- 4. Alpha Blending (Semi-transparent points so chess corner lines remain visible underneath) ---
+    const double alpha = 0.65; // 65% points, 35% original image
     for (int v = 0; v < image.rows; ++v) {
         for (int u = 0; u < image.cols; ++u) {
-            if (has_point.at<uchar>(v, u))
-                image.at<cv::Vec3b>(v, u) = color_buf.at<cv::Vec3b>(v, u);
+            if (has_point.at<uchar>(v, u)) {
+                cv::Vec3b img_col = image.at<cv::Vec3b>(v, u);
+                cv::Vec3b pt_col = color_buf.at<cv::Vec3b>(v, u);
+                image.at<cv::Vec3b>(v, u) = cv::Vec3b(
+                    static_cast<uchar>(alpha * pt_col[0] + (1.0 - alpha) * img_col[0]),
+                    static_cast<uchar>(alpha * pt_col[1] + (1.0 - alpha) * img_col[1]),
+                    static_cast<uchar>(alpha * pt_col[2] + (1.0 - alpha) * img_col[2])
+                );
+            }
         }
     }
 

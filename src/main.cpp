@@ -220,7 +220,19 @@ private:
                     auto it = rmse_by_name.find(base_name);
                     double frame_rmse = (it != rmse_by_name.end()) ? it->second : -1.0;
 
-                    calibrator_->projectPointsDebug(cloud, img, frame_rmse);
+                    LidarBoard matched_board;
+                    int valid_idx = -1;
+                    for (size_t i = 0; i < valid_bases.size(); ++i) {
+                        if (valid_bases[i] == base_name) {
+                            valid_idx = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                    if (valid_idx != -1 && valid_idx < static_cast<int>(all_lidar_boards.size())) {
+                        matched_board = all_lidar_boards[valid_idx];
+                    }
+
+                    calibrator_->projectPointsDebug(cloud, img, frame_rmse, matched_board);
                     std::string out_path = "debug/projections/" + base_name + "_projected.png";
                     try {
                         cv::imwrite(out_path, img);

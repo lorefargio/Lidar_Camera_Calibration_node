@@ -204,8 +204,9 @@ public:
      * @param cloud Input point cloud.
      * @param image Image to draw projections on.
      * @param frame_rmse RMSE of the current frame to display.
+     * @param board The detected LiDAR chessboard target for occlusion masking.
      */
-    void projectPointsDebug(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image, double frame_rmse = -1.0);
+    void projectPointsDebug(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image, double frame_rmse = -1.0, const LidarBoard& board = LidarBoard());
 
     /**
      * @brief Updates camera intrinsics.
