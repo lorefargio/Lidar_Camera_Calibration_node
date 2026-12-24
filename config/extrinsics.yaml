@@ -1,0 +1,13 @@
+# LiDAR to camera (optical frame) extrinsics: P_camera = R * P_lidar + t
+# The only copy: the launch files of the LiDAR and fusion packages load this file.
+#
+# PROVISIONAL. Estimated without a board from the bag 20260415_Acceleration_Fusion_Synced: LiDAR cone
+# clusters against the masks of best_yolo26.pt (661 matches), together with a time shift of -15 ms
+# (timeshift_ms in lidar_camera_fusion/config/fusion.yaml). Estimated on one half of the bag and
+# evaluated on the other, 87-89% of the clusters fall on their mask (14-26% with the previous values).
+# Roll and pitch are weakly observable (about 1 deg) and trade off with the translation: replace this
+# file with a board calibration made on the car, see docs/recording_guide.md.
+/**:
+  ros__parameters:
+    extrinsic_rotation: [0.9998988, 0.0142221, -0.0003733, -0.0004156, 0.0029714, -0.9999955, -0.0142210, 0.9998944, 0.0029770]
+    extrinsic_translation: [0.0658, -0.0319, -0.0480]
