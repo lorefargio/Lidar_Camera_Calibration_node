@@ -52,15 +52,13 @@ class SnapshotTool(Node):
             cv2.putText(display, f"SYNC READY - Captured: {self.count}", (30, 40), 
                         cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
             
-            t_img = img_msg.header.stamp.sec + img_msg.header.stamp.nanosec * 1e-9
-            t_pc = pc_msg.header.stamp.sec + pc_msg.header.stamp.nanosec * 1e-9
-            offset = abs(t_img - t_pc) * 1000
+            offset = self.offset_ms(img_msg, pc_msg)
             cv2.putText(display, f"Offset: {offset:.2f} ms", (30, 80), 
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
             
             cv2.imshow(self.window_name, display)
         except Exception as e:
-            pass
+            self.get_logger().warn(f'Cannot show the image: {e}', throttle_duration_sec=2.0)
 
         # Gestione input tastiera all'interno del callback
         key = cv2.waitKey(1) & 0xFF
@@ -72,6 +70,11 @@ class SnapshotTool(Node):
         # Controllo chiusura finestra (X)
         if cv2.getWindowProperty(self.window_name, cv2.WND_PROP_VISIBLE) < 1:
             self.shutdown_node()
+
+    @staticmethod
+    def offset_ms(a, b):
+        sec = a.header.stamp.sec - b.header.stamp.sec
+        return abs(sec * 1e3 + (a.header.stamp.nanosec - b.header.stamp.nanosec) * 1e-6)
 
     def save_data(self):
         if self.last_img_msg is None or self.last_pc_msg is None:
@@ -86,7 +89,7 @@ class SnapshotTool(Node):
             cv2.imwrite(os.path.join(self.save_path, img_name), cv_img)
             self.save_pcd_robust(os.path.join(self.save_path, pcd_name), self.last_pc_msg)
 
-            offset_ms = abs(self.last_img_msg.header.stamp.nanosec - self.last_pc_msg.header.stamp.nanosec) * 1e-6
+            offset_ms = self.offset_ms(self.last_img_msg, self.last_pc_msg)
             print(f"[*] Snapshot {self.count} salvato! (Offset: {offset_ms:.2f} ms)")
             self.count += 1
         except Exception as e:

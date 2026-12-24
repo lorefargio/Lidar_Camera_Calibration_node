@@ -19,7 +19,13 @@ def generate_launch_description():
     snapshot_dir_cmd = DeclareLaunchArgument(
         'snapshot_dir',
         default_value='',
-        description='Path to the directory containing snapshots for offline calibration'
+        description='Directory with the snapshots (.png and .pcd pairs), required'
+    )
+
+    output_file_cmd = DeclareLaunchArgument(
+        'output_file',
+        default_value='extrinsics.yaml',
+        description='Where to save the extrinsics, as a ROS parameter file'
     )
 
     # 1. Intrinsic Calibration Mode
@@ -40,7 +46,10 @@ def generate_launch_description():
         condition=UnlessCondition(LaunchConfiguration('perform_intrinsic')),
         parameters=[
             os.path.join(pkg_share, 'config', 'params.yaml'),
-            {'snapshot_dir': LaunchConfiguration('snapshot_dir')}
+            {
+                'snapshot_dir': LaunchConfiguration('snapshot_dir'),
+                'output_file': LaunchConfiguration('output_file'),
+            }
         ],
         output='screen'
     )
@@ -48,6 +57,7 @@ def generate_launch_description():
     return LaunchDescription([
         perform_intrinsic_cmd,
         snapshot_dir_cmd,
+        output_file_cmd,
         intrinsic_calibration_node,
         extrinsic_calibration_node
     ])

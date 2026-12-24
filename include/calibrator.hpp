@@ -2,8 +2,6 @@
 #define CALIBRATOR_HPP
 
 #include <rclcpp/rclcpp.hpp>
-#include <sensor_msgs/msg/image.hpp>
-#include <sensor_msgs/msg/point_cloud2.hpp>
 #include <opencv2/opencv.hpp>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -13,6 +11,9 @@
 #include <pcl/common/pca.h>
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
+#include <array>
+#include <string>
+#include <vector>
 
 /**
  * @struct LidarBoard
@@ -29,47 +30,66 @@ struct LidarBoard {
 
 /**
  * @struct CalibrationConfig
- * @brief Configuration parameters for the calibration process.
+ * @brief Configuration parameters. The defaults are the same as in config/params.yaml.
  */
 struct CalibrationConfig {
-    int board_width;                  ///< Number of internal corners in the board's width.
-    int board_height;                 ///< Number of internal corners in the board's height.
-    double square_size;               ///< Size of a single square on the chessboard in meters.
-    double board_dimension_width;      ///< Physical width of the board in meters.
-    double board_dimension_height;     ///< Physical height of the board in meters.
-    double cluster_tolerance;         ///< Euclidean clustering distance threshold.
-    int min_cluster_size;             ///< Minimum number of points for a cluster.
-    int max_cluster_size;             ///< Maximum number of points for a cluster.
-    float intensity_threshold;        ///< Intensity threshold for chessboard pattern detection.
-    float intensity_segmentation_threshold; ///< Threshold for initial point cloud filtering.
-    bool use_intensity_refinement;    ///< Enable intensity-based centroid refinement.
-    double horizon_weight;            ///< Weight for the horizon constraint in optimization.
-    
-    double roi_x_min, roi_x_max;      ///< Region of Interest in X-axis (meters).
-    double roi_y_min, roi_y_max;      ///< Region of Interest in Y-axis (meters).
-    double roi_z_min, roi_z_max;      ///< Region of Interest in Z-axis (meters).
+    int board_width = 10;                    ///< Number of internal corners along the board width.
+    int board_height = 7;                    ///< Number of internal corners along the board height.
+    double square_size = 0.025;              ///< Side of a square (m).
+    double board_dimension_width = 0.386;    ///< Physical board width (m).
+    double board_dimension_height = 0.274;   ///< Physical board height (m).
+    double cluster_tolerance = 0.08;         ///< Euclidean clustering distance (m).
+    int min_cluster_size = 50;
+    int max_cluster_size = 2000;
+    double intensity_threshold = 9.0;        ///< Intensity of the white squares.
+    double intensity_segmentation_threshold = 8.0; ///< Points below this intensity are discarded.
+    bool use_intensity_refinement = true;    ///< Intensity-weighted board centre.
+    double horizon_weight = 100.0;           ///< Prior on a level mounting: 1 deg of tilt costs weight * 0.0175.
 
-    double ransac_plane_distance_threshold; ///< Distance threshold for PCL plane RANSAC.
-    int ransac_plane_min_inliers;          ///< Minimum number of inliers for a valid plane.
-    double ransac_pose_rotation_threshold;  ///< Rotation similarity threshold for pose RANSAC.
-    double ransac_pose_translation_threshold; ///< Translation similarity threshold for pose RANSAC.
-    int ransac_pose_min_inliers;           ///< Minimum inliers for pose RANSAC to succeed.
-    int ransac_pose_iterations;            ///< Iterations for pose RANSAC.
-    double pnp_max_reprojection_error;     ///< Maximum mean reprojection error for candidate pose.
+    double roi_x_min = -2.5, roi_x_max = 2.5;
+    double roi_y_min = 0.5, roi_y_max = 5.0;
+    double roi_z_min = -1.0, roi_z_max = 1.5;
 
-    cv::Mat K;                        ///< Camera intrinsic matrix.
-    cv::Mat D;                        ///< Camera distortion coefficients.
+    double ransac_plane_distance_threshold = 0.02;
+    int ransac_plane_min_inliers = 20;
+    double ransac_pose_rotation_threshold = 0.3;    ///< (rad)
+    double ransac_pose_translation_threshold = 0.3; ///< (m)
+    int ransac_pose_min_inliers = 3;
+    double pnp_max_reprojection_error = 8.0;        ///< (px)
+
+    cv::Mat K;                               ///< Camera intrinsic matrix.
+    cv::Mat D;                               ///< Distortion coefficients.
+    cv::Size image_size{960, 540};           ///< Resolution K refers to.
+};
+
+/**
+ * @struct CalibrationFrame
+ * @brief Detections of one image / point cloud pair.
+ */
+struct CalibrationFrame {
+    std::string name;
+    std::vector<cv::Point2f> corners;
+    std::vector<LidarBoard> candidates;      ///< Every cluster with the size of the board.
 };
 
 /**
  * @struct CalibrationMetrics
- * @brief Results and quality metrics of the calibration.
+ * @brief Quality of a calibration. All errors are in pixels.
+ *
+ * The solver also estimates a small offset of the board in every frame, because the LiDAR locates the
+ * pattern only to about 1 cm. Those offsets absorb most of the error, so rmse_with_offsets says how well
+ * the model fits, not how accurate the extrinsics are. Use rmse and rmse_leave_one_out for that.
  */
 struct CalibrationMetrics {
-    double rmse_pixels;               ///< Root Mean Square Error in pixels.
-    double max_error_pixels;          ///< Maximum reprojection error in pixels.
-    int successful_frames;            ///< Number of frames successfully used for calibration.
-    std::vector<double> per_frame_rmse; ///< RMSE for each individual frame.
+    double rmse_with_offsets = 0.0;          ///< Fit residual, with the per-frame offsets applied.
+    double rmse = 0.0;                       ///< Error of the extrinsics alone.
+    double rmse_leave_one_out = 0.0;         ///< Error on frames that were not used to calibrate.
+    double max_error = 0.0;                  ///< Worst corner, extrinsics alone.
+    int frames_used = 0;
+    std::vector<double> per_frame_rmse;      ///< Extrinsics alone, one per input frame; -1 when not used.
+    /// Jackknife standard deviation of: pitch, yaw, roll (deg), tx, ty, tz (m) in the camera frame.
+    std::array<double, 6> std_dev{};
+    std::vector<std::string> warnings;       ///< Reasons not to trust the result.
 };
 
 /**
@@ -99,7 +119,7 @@ struct ReprojectionCost {
           fx_(K.at<double>(0,0)), fy_(K.at<double>(1,1)), 
           cx_(K.at<double>(0,2)), cy_(K.at<double>(1,2)),
           ex_(ex), ey_(ey), normal_(normal) {
-        for(int i=0; i<8; ++i) d_[i] = (i < D.total()) ? D.at<double>(i) : 0.0;
+        for (int i = 0; i < 8; ++i) d_[i] = (i < static_cast<int>(D.total())) ? D.at<double>(i) : 0.0;
     }
 
     /**
@@ -164,7 +184,7 @@ public:
      * @brief Constructor for Calibrator.
      * @param config Calibration configuration.
      */
-    Calibrator(const CalibrationConfig& config);
+    explicit Calibrator(const CalibrationConfig& config);
     
     /**
      * @brief Extracts chessboard corners from an image.
@@ -176,69 +196,61 @@ public:
     bool extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners, const std::string& debug_prefix = "");
 
     /**
-     * @brief Detects the calibration board in a LiDAR point cloud.
-     * @param cloud Input point cloud.
-     * @param debug_prefix Prefix for debug files.
-     * @return LidarBoard object containing board details.
+     * @brief Finds every cluster with the size of the calibration board.
+     *
+     * Background objects can have the same size, so the choice is left to solveExtrinsics, which keeps
+     * the candidate that agrees with the other frames.
      */
-    LidarBoard extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, const std::string& debug_prefix = "");
-    
-    /**
-     * @brief Solves for extrinsic parameters (R, t) using batch optimization.
-     * @param all_image_points Detected corners for all frames.
-     * @param all_lidar_boards Detected LiDAR boards for all frames.
-     * @return True if optimization succeeded.
-     */
-    bool solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_image_points,
-                        const std::vector<LidarBoard>& all_lidar_boards);
-                        
-    /**
-     * @brief Projects LiDAR points onto an image using current extrinsics.
-     * @param cloud Input point cloud.
-     * @param image Image to draw projections on.
-     */
-    void projectPoints(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image);
+    std::vector<LidarBoard> extractLidarBoards(const pcl::PointCloud<pcl::PointXYZI>::Ptr& cloud, const std::string& debug_prefix = "");
+
+    /// Board with the corner grid built from its centre and axes (ex right, ey up).
+    LidarBoard makeBoard(const Eigen::Vector3f& center, const Eigen::Vector3f& ex, const Eigen::Vector3f& ey, const Eigen::Vector3f& normal) const;
 
     /**
-     * @brief Advanced projection with depth buffering and RMSE annotation.
-     * @param cloud Input point cloud.
-     * @param image Image to draw projections on.
-     * @param frame_rmse RMSE of the current frame to display.
-     * @param board The detected LiDAR chessboard target for occlusion masking.
+     * @brief Estimates the extrinsics (P_camera = R * P_lidar + t) from all the frames.
+     * @return False if there is no consensus or the optimisation does not converge.
      */
-    void projectPointsDebug(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, cv::Mat& image, double frame_rmse = -1.0, const LidarBoard& board = LidarBoard());
+    bool solveExtrinsics(const std::vector<CalibrationFrame>& frames);
+
+    /// Quality of the last solution. Solves the problem once more per frame (leave-one-out).
+    CalibrationMetrics computeMetrics() const;
+
+    /// Projects the cloud on the image with depth buffering; frame_rmse < 0 is not printed.
+    void projectPointsDebug(const pcl::PointCloud<pcl::PointXYZI>::Ptr& cloud, cv::Mat& image, double frame_rmse = -1.0, const LidarBoard& board = LidarBoard()) const;
+
+    /// Board used in a frame, or a board with found = false.
+    LidarBoard selectedBoard(size_t frame) const;
 
     /**
-     * @brief Updates camera intrinsics.
-     * @param K New camera matrix.
+     * @brief Saves the extrinsics as a ROS parameter file that the other nodes can load directly.
+     * @param source Where the data come from, written in the file.
+     * @return False if the file cannot be written.
      */
-    void updateIntrinsics(const cv::Mat& K) { config_.K = K; }
+    bool saveResults(const std::string& path, const CalibrationMetrics& metrics, const std::string& source) const;
 
-    /**
-     * @brief Computes calibration quality metrics.
-     * @param image_points Detected image corners.
-     * @param all_lidar_boards Detected LiDAR boards.
-     * @return CalibrationMetrics structure.
-     */
-    CalibrationMetrics computeMetrics(const std::vector<std::vector<cv::Point2f>>& image_points,
-                                    const std::vector<LidarBoard>& all_lidar_boards);
-
-    /**
-     * @brief Saves calibration results to a YAML file.
-     * @param file_path Destination path.
-     * @param metrics Calculated metrics.
-     */
-    void saveResults(const std::string& file_path, const CalibrationMetrics& metrics);
+    const cv::Mat& rotation() const { return R_; }
+    const cv::Mat& translation() const { return t_; }
 
 private:
+    using Pose = std::array<double, 6>;      ///< Angle-axis and translation.
+    using Offsets = std::array<double, 4>;   ///< dx, dy, dz, da of the board in its own plane.
+
+    struct Selection {
+        int candidate = -1;
+        int orientation = 0;                 ///< bit 0: columns reversed, bit 1: rows reversed.
+    };
+
+    /// Non-linear refinement on the selected frames, optionally leaving one out.
+    bool refine(Pose& pose, std::vector<Offsets>& offsets, int excluded_frame = -1) const;
+    std::vector<cv::Point3f> objectPoints(const LidarBoard& board, int orientation, const Offsets& offsets = {}) const;
+    std::vector<double> squaredErrors(size_t frame, const Pose& pose, const Offsets& offsets = {}) const;
+
     CalibrationConfig config_;
     cv::Mat R_, t_;
-    double rotation_aa_[3]; 
-    double translation_[3];
-    int consensus_orient_ = -1;
-    std::vector<std::array<double, 4>> frame_params_; // dx, dy, dz, da
-    std::vector<LidarBoard> all_lidar_boards_;
-    std::vector<int> best_frame_orients_;
+    Pose pose_{};
+    std::vector<CalibrationFrame> frames_;
+    std::vector<Selection> selection_;
+    std::vector<Offsets> offsets_;
 };
 
 #endif

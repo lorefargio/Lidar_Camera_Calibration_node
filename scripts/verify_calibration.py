@@ -1,73 +1,56 @@
 #!/usr/bin/env python3
-import yaml
-import numpy as np
+"""Prints a readable report of an extrinsics file and flags what should not be trusted."""
 import sys
 
-def verify_calibration(yaml_file):
-    print("\n" + "="*45)
-    print("      CALIBRATION VERIFICATION REPORT")
-    print("="*45)
+import numpy as np
+import yaml
 
-    try:
-        with open(yaml_file, 'r') as f:
-            data = yaml.safe_load(f)
-    except Exception as e:
-        print(f"Error loading file: {e}")
-        return
+NOMINAL = np.array([[1, 0, 0], [0, 0, -1], [0, 1, 0]], dtype=float)
 
-    if 'extrinsic_calibration' not in data or 'metrics' not in data:
-        print("Error: YAML file does not contain required calibration data.")
-        return
 
-    # Extract Data
-    R = np.array(data['extrinsic_calibration']['rotation_matrix']).reshape(3,3)
-    t = np.array(data['extrinsic_calibration']['translation_vector']).reshape(3,1)
-    rmse = data['metrics']['rmse_px']
-    max_err = data['metrics']['max_err_px']
-    frames = data['metrics']['frames_used']
+def mounting_angles(rotation):
+    """Pitch, yaw and roll (deg, camera axes) with respect to a perfectly aligned mounting."""
+    delta = rotation @ NOMINAL.T
+    axis = np.array([delta[2, 1] - delta[1, 2], delta[0, 2] - delta[2, 0], delta[1, 0] - delta[0, 1]])
+    sine = np.linalg.norm(axis) / 2
+    angle = np.arctan2(sine, (np.trace(delta) - 1) / 2)
+    return np.degrees(axis / (2 * sine) * angle) if sine > 1e-12 else np.zeros(3)
 
-    # Scoring
-    if rmse < 2.0:
-        score = "EXCELLENT (Competition Ready)"
-        color = "\033[92m" # Green
-    elif rmse < 5.0:
-        score = "GOOD (Usable)"
-        color = "\033[93m" # Yellow
-    else:
-        score = "POOR (Re-calibrate required)"
-        color = "\033[91m" # Red
-    reset = "\033[0m"
 
-    print(f"\nRESULTS SUMMARY:")
-    print(f"----------------")
-    print(f"Overall RMSE: {color}{rmse:.4f} px{reset} -> {score}")
-    print(f"Max Error:    {max_err:.4f} px")
-    print(f"Frames Used:  {frames}")
+def main():
+    if len(sys.argv) != 2:
+        sys.exit('Usage: verify_calibration.py <extrinsics.yaml>')
+    with open(sys.argv[1], encoding='utf-8') as f:
+        params = yaml.safe_load(f)['/**']['ros__parameters']
 
-    print(f"\nEXTRINSIC PARAMETERS (LiDAR -> Camera):")
-    print(f"---------------------------------------")
-    print(f"Rotation Matrix R:\n{R}")
-    print(f"\nTranslation Vector t (meters):\n{t}")
-    
-    # Calculate approximate Euler angles (RPY) for human readability
-    sy = np.sqrt(R[0,0] * R[0,0] + R[1,0] * R[1,0])
-    singular = sy < 1e-6
-    if not singular:
-        x = np.arctan2(R[2,1] , R[2,2])
-        y = np.arctan2(-R[2,0], sy)
-        z = np.arctan2(R[1,0], R[0,0])
-    else:
-        x = np.arctan2(-R[1,2], R[1,1])
-        y = np.arctan2(-R[2,0], sy)
-        z = 0
-    
-    rpy_deg = np.degrees([x, y, z])
-    print(f"\nRotation Angles (Roll, Pitch, Yaw) degrees:")
-    print(f"[{rpy_deg[0]:.2f}, {rpy_deg[1]:.2f}, {rpy_deg[2]:.2f}]")
-    print("="*45 + "\n")
+    rotation = np.array(params['extrinsic_rotation']).reshape(3, 3)
+    translation = np.array(params['extrinsic_translation'])
+    problems = []
+    if not np.allclose(rotation @ rotation.T, np.eye(3), atol=1e-4) or np.linalg.det(rotation) < 0:
+        problems.append('extrinsic_rotation is not a rotation matrix')
 
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python3 verify_calibration.py <results.yaml>")
-    else:
-        verify_calibration(sys.argv[1])
+    pitch, yaw, roll = mounting_angles(rotation)
+    print(f'Mounting:    pitch {pitch:.2f}, yaw {yaw:.2f}, roll {roll:.2f} deg')
+    print(f'Translation: {np.array2string(translation, precision=4)} m')
+
+    info = params.get('calibration_info', {})
+    for key, value in info.items():
+        print(f'{key + ":":28s}{value}')
+
+    if 'rmse_px' in info:
+        focal = info['camera_matrix'][0]
+        rmse = info['rmse_px']
+        print(f'\n{rmse:.1f} px are {rmse / focal * 10 * 100:.1f} cm at 10 m')
+        if rmse > 5:
+            problems.append(f'RMSE of {rmse:.1f} px: calibrate again')
+        if info['std_pitch_yaw_roll_deg'][0] > 0.3:
+            problems.append('the poses do not determine the pitch: see docs/recording_guide.md')
+        if info['rmse_leave_one_out_px'] > 1.5 * rmse:
+            problems.append('the result depends on single frames: record more poses')
+    for problem in problems:
+        print(f'WARNING: {problem}')
+    sys.exit(1 if problems else 0)
+
+
+if __name__ == '__main__':
+    main()

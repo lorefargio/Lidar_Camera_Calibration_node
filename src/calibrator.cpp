@@ -7,8 +7,12 @@
 #include <pcl/search/kdtree.h>
 #include <filesystem>
 #include <Eigen/Dense>
-#include <numeric>
-#include <random>
+#include <algorithm>
+#include <cmath>
+#include <ctime>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 
 namespace fs = std::filesystem;
 
@@ -33,37 +37,47 @@ struct OffsetRegularization {
 
 /**
  * @struct HorizonConstraint
- * @brief Ensures the LiDAR Z-axis aligns with the Camera Y-axis (downwards).
+ * @brief Soft prior: the LiDAR z axis (up) points along the camera -y axis.
  */
 struct HorizonConstraint {
     HorizonConstraint(double weight) : weight_(weight) {}
     template <typename T>
     bool operator()(const T* const camera_rotation, T* residuals) const {
-        // camera_rotation is Angle-Axis LiDAR -> Camera
-        T R[9];
+        T R[9];  // column-major: R[6..8] is the LiDAR z axis in the camera frame
         ceres::AngleAxisToRotationMatrix(camera_rotation, R);
-        
-        // Ceres AngleAxisToRotationMatrix: column-major storage
-        // R[0..2] = col 0 = immagine di LiDAR X+ nel frame camera
-        // R[3..5] = col 1 = immagine di LiDAR Y+ nel frame camera  
-        // R[6..8] = col 2 = immagine di LiDAR Z+ nel frame camera
-        //
-        // LiDAR Z+ (su) deve mappare a Camera Y- (su in OpenCV):
-        residuals[0] = T(weight_) * (R[6] - T( 0.0));  // cam_x component of lidar_Z = 0
-        residuals[1] = T(weight_) * (R[7] - T(-1.0));  // cam_y component of lidar_Z = -1
-        residuals[2] = T(weight_) * (R[8] - T( 0.0));  // cam_z component of lidar_Z = 0
-        
+        residuals[0] = T(weight_) * R[6];
+        residuals[1] = T(weight_) * (R[7] + T(1.0));
+        residuals[2] = T(weight_) * R[8];
         return true;
     }
     double weight_;
 };
+
+const rclcpp::Logger kLogger = rclcpp::get_logger("lidar_camera_calibration");
+
+/// Rotation with respect to the nominal mounting (deg, about the camera axes): pitch, yaw, roll.
+std::array<double, 3> mountingAngles(const double* angle_axis) {
+    double R[9];
+    ceres::AngleAxisToRotationMatrix(angle_axis, R);
+    const Eigen::Matrix3d rotation = Eigen::Map<Eigen::Matrix3d>(R);
+    Eigen::Matrix3d nominal;
+    nominal << 1, 0, 0, 0, 0, -1, 0, 1, 0;
+    const Eigen::AngleAxisd delta(Eigen::Matrix3d(rotation * nominal.transpose()));
+    const Eigen::Vector3d v = delta.axis() * delta.angle() * 180.0 / M_PI;
+    return {v.x(), v.y(), v.z()};
+}
+
+double rootMean(const std::vector<double>& squared) {
+    double sum = 0.0;
+    for (double e : squared) sum += e;
+    return squared.empty() ? 0.0 : std::sqrt(sum / static_cast<double>(squared.size()));
+}
 
 } // namespace
 
 Calibrator::Calibrator(const CalibrationConfig& config) : config_(config) {
     R_ = cv::Mat::eye(3, 3, CV_64F);
     t_ = cv::Mat::zeros(3, 1, CV_64F);
-    for(int i=0; i<3; ++i) { rotation_aa_[i] = 0.0; translation_[i] = 0.0; }
 }
 
 bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point2f>& corners, const std::string& debug_prefix) {
@@ -76,7 +90,13 @@ bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point
     if (!found) {
         found = cv::findChessboardCorners(gray, board_size, corners, cv::CALIB_CB_ADAPTIVE_THRESH);
         if (found) {
-            cv::cornerSubPix(gray, corners, cv::Size(11, 11), cv::Size(-1, -1),
+            // The window must not reach the neighbouring corners: far boards have squares of a few pixels
+            float spacing = std::numeric_limits<float>::max();
+            for (size_t i = 1; i < corners.size(); ++i) {
+                if (i % config_.board_width != 0) spacing = std::min<float>(spacing, cv::norm(corners[i] - corners[i - 1]));
+            }
+            const int half = std::clamp(static_cast<int>(spacing * 0.4f), 2, 11);
+            cv::cornerSubPix(gray, corners, cv::Size(half, half), cv::Size(-1, -1),
                 cv::TermCriteria(cv::TermCriteria::EPS + cv::TermCriteria::COUNT, 30, 0.1));
         }
     }
@@ -90,13 +110,31 @@ bool Calibrator::extractImageCorners(const cv::Mat& image, std::vector<cv::Point
     return found;
 }
 
-LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud, const std::string& debug_prefix) {
+LidarBoard Calibrator::makeBoard(const Eigen::Vector3f& center, const Eigen::Vector3f& ex, const Eigen::Vector3f& ey, const Eigen::Vector3f& normal) const {
     LidarBoard board;
-    if (!cloud || cloud->empty()) return board;
+    board.found = true;
+    board.center = center;
+    board.ex = ex;
+    board.ey = ey;
+    board.normal = normal;
+    for (int i = 0; i < config_.board_height; ++i) {
+        for (int j = 0; j < config_.board_width; ++j) {
+            const float rx = (j - (config_.board_width - 1) / 2.0f) * config_.square_size;
+            const float ry = (i - (config_.board_height - 1) / 2.0f) * config_.square_size;
+            const Eigen::Vector3f p = center + rx * ex + ry * ey;
+            board.internal_corners.push_back(pcl::PointXYZ(p.x(), p.y(), p.z()));
+        }
+    }
+    return board;
+}
+
+std::vector<LidarBoard> Calibrator::extractLidarBoards(const pcl::PointCloud<pcl::PointXYZI>::Ptr& cloud, const std::string& debug_prefix) {
+    std::vector<LidarBoard> boards;
+    if (!cloud || cloud->empty()) return boards;
 
     auto processed = std::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
     for (const auto &pt : cloud->points) {
-        if (std::isfinite(pt.x) &&
+        if (std::isfinite(pt.x) && std::isfinite(pt.y) && std::isfinite(pt.z) &&
             pt.y > config_.roi_y_min && pt.y < config_.roi_y_max &&
             pt.x > config_.roi_x_min && pt.x < config_.roi_x_max &&
             pt.z > config_.roi_z_min && pt.z < config_.roi_z_max &&
@@ -105,11 +143,11 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         }
     }
 
-    RCLCPP_DEBUG(rclcpp::get_logger("lidar_camera_calibration"), 
+    RCLCPP_DEBUG(kLogger, 
                  "[%s] Raw cloud: %zu points. Processed: %zu points after ROI & Intensity > %.1f", 
                  debug_prefix.c_str(), cloud->size(), processed->size(), config_.intensity_segmentation_threshold);
 
-    if (processed->size() < 20) return board;
+    if (processed->size() < 20) return boards;
 
     pcl::search::KdTree<pcl::PointXYZI>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZI>);
     tree->setInputCloud(processed);
@@ -122,7 +160,7 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
     ec.setInputCloud(processed);
     ec.extract(clusters);
 
-    RCLCPP_DEBUG(rclcpp::get_logger("lidar_camera_calibration"), 
+    RCLCPP_DEBUG(kLogger, 
                  "[%s] Found %zu clusters using EuclideanClusterExtraction (min: %d, max: %d, tol: %.2f)", 
                  debug_prefix.c_str(), clusters.size(), config_.min_cluster_size, config_.max_cluster_size, config_.cluster_tolerance);
 
@@ -146,7 +184,7 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         seg.segment(*inliers, *coeffs);
 
         if (static_cast<int>(inliers->indices.size()) < config_.ransac_plane_min_inliers) {
-            RCLCPP_DEBUG(rclcpp::get_logger("lidar_camera_calibration"), 
+            RCLCPP_DEBUG(kLogger, 
                          "[%s] Cluster %d: %zu pts -> RANSAC Plane: too few inliers (%zu)", 
                          debug_prefix.c_str(), cluster_idx++, cluster->size(), inliers->indices.size());
             continue;
@@ -189,19 +227,19 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
         // --- Step 5: swap so ex=long axis, ey=short axis ---
         if (w < h) { std::swap(w, h); std::swap(ex, ey); }
 
-        RCLCPP_DEBUG(rclcpp::get_logger("lidar_camera_calibration"), 
+        RCLCPP_DEBUG(kLogger, 
                      "[%s] Cluster %d: size=%zu, plane_inliers=%zu, w=%.3f (tgt=%.3f), h=%.3f (tgt=%.3f)", 
                      debug_prefix.c_str(), cluster_idx++, cluster->size(), inliers->indices.size(), w, target_w, h, target_h);
 
         // --- Step 6: dimension check ---
         if (std::abs(w - target_w) > target_w * 0.10) {
-            RCLCPP_DEBUG(rclcpp::get_logger("lidar_camera_calibration"), 
+            RCLCPP_DEBUG(kLogger, 
                          "[%s] Cluster rejected on width diff: |%.3f - %.3f| = %.3f (> %.3f)", 
                          debug_prefix.c_str(), w, target_w, std::abs(w - target_w), target_w * 0.10);
             continue;
         }
         if (std::abs(h - target_h) > target_h * 0.10) {
-            RCLCPP_DEBUG(rclcpp::get_logger("lidar_camera_calibration"), 
+            RCLCPP_DEBUG(kLogger, 
                          "[%s] Cluster rejected on height diff: |%.3f - %.3f| = %.3f (> %.3f)", 
                          debug_prefix.c_str(), h, target_h, std::abs(h - target_h), target_h * 0.10);
             continue;
@@ -266,191 +304,250 @@ LidarBoard Calibrator::extractLidarBoard(const pcl::PointCloud<pcl::PointXYZI>::
             center = mean_pt + ((xmn+xmx)/2.0f)*ex + ((ymn+ymx)/2.0f)*ey;
         }
 
-        // --- Step 9: fill board and generate corners ---
-        board.found  = true;
-        board.ex     = ex;
-        board.ey     = ey;
-        board.normal = normal;
-        board.center = center;
-
-        for (int i = 0; i < config_.board_height; ++i) {
-            for (int j = 0; j < config_.board_width; ++j) {
-                float rx = (j - (config_.board_width  - 1) / 2.0f) * config_.square_size;
-                float ry = (i - (config_.board_height - 1) / 2.0f) * config_.square_size;
-                Eigen::Vector3f p = center + rx * ex + ry * ey;
-                board.internal_corners.push_back(pcl::PointXYZ(p.x(), p.y(), p.z()));
-            }
-        }
+        boards.push_back(makeBoard(center, ex, ey, normal));
 
         if (!debug_prefix.empty()) {
             try {
                 fs::create_directories("debug");
-                pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_board.pcd", *plane_cloud);
+                pcl::io::savePCDFileBinary("debug/" + debug_prefix + "_lidar_board_" + std::to_string(boards.size() - 1) + ".pcd", *plane_cloud);
             } catch (const std::exception& e) {
-                RCLCPP_WARN(rclcpp::get_logger("lidar_camera_calibration"),
+                RCLCPP_WARN(kLogger,
                             "Failed to save debug PCD: %s", e.what());
             }
         }
 
-        return board;
     }
 
-    return board;
+    return boards;
 }
 
-bool Calibrator::solveExtrinsics(const std::vector<std::vector<cv::Point2f>>& all_img,
-                               const std::vector<LidarBoard>& all_lidar) {
-    frame_params_.assign(all_img.size(), {0.0, 0.0, 0.0, 0.0});
-    if (all_img.empty()) return false;
+std::vector<cv::Point3f> Calibrator::objectPoints(const LidarBoard& board, int orientation, const Offsets& offsets) const {
+    std::vector<cv::Point3f> points;
+    points.reserve(config_.board_width * config_.board_height);
+    const double ca = std::cos(offsets[3]), sa = std::sin(offsets[3]);
+    for (int r = 0; r < config_.board_height; ++r) {
+        for (int c = 0; c < config_.board_width; ++c) {
+            const int jj = (orientation & 1) ? (config_.board_width - 1 - c) : c;
+            const int ii = (orientation & 2) ? (config_.board_height - 1 - r) : r;
+            const double rx = (jj - (config_.board_width - 1) / 2.0) * config_.square_size;
+            const double ry = (ii - (config_.board_height - 1) / 2.0) * config_.square_size;
+            const float lx = static_cast<float>(rx * ca - ry * sa + offsets[0]);
+            const float ly = static_cast<float>(rx * sa + ry * ca + offsets[1]);
+            const Eigen::Vector3f p = board.center + lx * board.ex + ly * board.ey + static_cast<float>(offsets[2]) * board.normal;
+            points.emplace_back(p.x(), p.y(), p.z());
+        }
+    }
+    return points;
+}
 
-    struct SnapshotResult {
-        size_t f_idx;
-        int orient;
+bool Calibrator::solveExtrinsics(const std::vector<CalibrationFrame>& frames) {
+    frames_ = frames;
+    selection_.assign(frames.size(), {});
+    offsets_.assign(frames.size(), Offsets{});
+
+    struct Hypothesis {
+        size_t frame;
+        Selection selection;
         cv::Mat r, t;
-        double err;
+        double error;
     };
-    std::vector<SnapshotResult> results;
+    std::vector<Hypothesis> hypotheses;
 
-    // 1. Independent PnP for every snapshot and orientation
-    for (size_t f = 0; f < all_img.size(); ++f) {
-        for (int orient = 0; orient < 4; ++orient) {
-            std::vector<cv::Point3f> obj;
-            for (int i = 0; i < config_.board_height; ++i) {
-                for (int j = 0; j < config_.board_width; ++j) {
-                    int jj = (orient & 1) ? (config_.board_width - 1 - j) : j;
-                    int ii = (orient & 2) ? (config_.board_height - 1 - i) : i;
-                    obj.push_back(cv::Point3f(all_lidar[f].internal_corners[ii * config_.board_width + jj].x,
-                                             all_lidar[f].internal_corners[ii * config_.board_width + jj].y,
-                                             all_lidar[f].internal_corners[ii * config_.board_width + jj].z));
-                }
-            }
-            cv::Mat r, t;
-            if (cv::solvePnP(obj, all_img[f], config_.K, config_.D, r, t)) {
-                std::vector<cv::Point2f> proj; cv::projectPoints(obj, r, t, config_.K, config_.D, proj);
-                double err = 0; for (size_t k = 0; k < proj.size(); ++k) err += cv::norm(proj[k] - all_img[f][k]);
-                if ((err/proj.size()) < config_.pnp_max_reprojection_error) results.push_back({f, orient, r, t, err/proj.size()});
+    // 1. Independent PnP for every frame, candidate board and orientation
+    const size_t corner_count = static_cast<size_t>(config_.board_width * config_.board_height);
+    for (size_t f = 0; f < frames.size(); ++f) {
+        if (frames[f].corners.size() != corner_count) continue;
+        for (size_t k = 0; k < frames[f].candidates.size(); ++k) {
+            for (int orientation = 0; orientation < 4; ++orientation) {
+                const auto object = objectPoints(frames[f].candidates[k], orientation);
+                cv::Mat r, t;
+                if (!cv::solvePnP(object, frames[f].corners, config_.K, config_.D, r, t)) continue;
+                std::vector<cv::Point2f> projected;
+                cv::projectPoints(object, r, t, config_.K, config_.D, projected);
+                double error = 0.0;
+                for (size_t i = 0; i < projected.size(); ++i) error += cv::norm(projected[i] - frames[f].corners[i]);
+                error /= static_cast<double>(projected.size());
+                if (error < config_.pnp_max_reprojection_error) hypotheses.push_back({f, {static_cast<int>(k), orientation}, r, t, error});
             }
         }
     }
+    if (hypotheses.empty()) return false;
 
-    if (results.empty()) return false;
-
-    // 2. Snapshot RANSAC: Find the most consistent global (R, t)
-    std::mt19937 rng(42);
-    int best_inliers = -1;
-    cv::Mat best_R, best_T;
-    std::vector<int> best_frame_orients(all_img.size(), -1);
-
-    for (int iter = 0; iter < config_.ransac_pose_iterations; ++iter) {
-        std::uniform_int_distribution<int> dist(0, results.size() - 1);
-        auto const& sample = results[dist(rng)];
-        
+    // 2. Consensus: the hypothesis that most frames agree with. There are few, so all of them are tried.
+    int best_inliers = 0;
+    double best_error = 0.0;
+    size_t best = 0;
+    for (size_t s = 0; s < hypotheses.size(); ++s) {
+        std::vector<Selection> selection(frames.size());
+        std::vector<double> errors(frames.size(), std::numeric_limits<double>::max());
+        for (const auto& h : hypotheses) {
+            if (cv::norm(h.r - hypotheses[s].r) < config_.ransac_pose_rotation_threshold &&
+                cv::norm(h.t - hypotheses[s].t) < config_.ransac_pose_translation_threshold && h.error < errors[h.frame]) {
+                errors[h.frame] = h.error;
+                selection[h.frame] = h.selection;
+            }
+        }
         int inliers = 0;
-        std::vector<int> current_orients(all_img.size(), -1);
-        for (size_t f = 0; f < all_img.size(); ++f) {
-            double min_f_err = 1e10; int best_f_o = -1;
-            for (const auto& res : results) {
-                if (res.f_idx != f) continue;
-                // Check if this result matches the sample's pose
-                double d_rot = cv::norm(res.r - sample.r);
-                double d_trans = cv::norm(res.t - sample.t);
-                if (d_rot < config_.ransac_pose_rotation_threshold && d_trans < config_.ransac_pose_translation_threshold) {
-                    if (res.err < min_f_err) { min_f_err = res.err; best_f_o = res.orient; }
-                }
-            }
-            if (best_f_o != -1) { inliers++; current_orients[f] = best_f_o; }
+        double error = 0.0;
+        for (size_t f = 0; f < frames.size(); ++f) {
+            if (selection[f].candidate >= 0) { ++inliers; error += errors[f]; }
         }
-
-        if (inliers > best_inliers) {
+        if (inliers > best_inliers || (inliers == best_inliers && error < best_error)) {
             best_inliers = inliers;
-            best_R = sample.r.clone(); best_T = sample.t.clone();
-            best_frame_orients = current_orients;
+            best_error = error;
+            best = s;
+            selection_ = selection;
         }
     }
-
-    RCLCPP_INFO(rclcpp::get_logger("lidar_camera_calibration"), "Snapshot RANSAC: Found %d consistent frames.", best_inliers);
+    RCLCPP_INFO(kLogger, "Consensus: %d of %zu frames agree.", best_inliers, frames.size());
     if (best_inliers < config_.ransac_pose_min_inliers) return false;
 
-    // 3. Final Ceres Solve with inliers
-    std::vector<size_t> inlier_indices;
-    std::vector<cv::Point2f> all_img_pts;
-    std::vector<cv::Point3f> all_obj_pts;
-
-    for (size_t f = 0; f < all_img.size(); ++f) {
-        if (best_frame_orients[f] == -1) continue;
-        inlier_indices.push_back(f);
-        for (int r = 0; r < config_.board_height; ++r) {
-            for (int c = 0; c < config_.board_width; ++c) {
-                int jj = (best_frame_orients[f] & 1) ? (config_.board_width - 1 - c) : c;
-                int ii = (best_frame_orients[f] & 2) ? (config_.board_height - 1 - r) : r;
-                all_img_pts.push_back(all_img[f][r * config_.board_width + c]);
-                all_obj_pts.push_back(cv::Point3f(all_lidar[f].internal_corners[ii * config_.board_width + jj].x,
-                                                all_lidar[f].internal_corners[ii * config_.board_width + jj].y,
-                                                all_lidar[f].internal_corners[ii * config_.board_width + jj].z));
-            }
-        }
+    // 3. Joint refinement
+    for (int i = 0; i < 3; ++i) {
+        pose_[i] = hypotheses[best].r.at<double>(i);
+        pose_[i + 3] = hypotheses[best].t.at<double>(i);
     }
+    if (!refine(pose_, offsets_)) return false;
 
-    cv::Mat rv = best_R.clone(), tv = best_T.clone();
-    cv::solvePnP(all_obj_pts, all_img_pts, config_.K, config_.D, rv, tv,true,cv::SOLVEPNP_ITERATIVE);
-
-    for(int i=0; i<3; ++i) { rotation_aa_[i] = rv.at<double>(i); translation_[i] = tv.at<double>(i); }
-
-    ceres::Problem problem;
-    for (size_t f : inlier_indices) {
-        for (int r = 0; r < config_.board_height; ++r) {
-            for (int c = 0; c < config_.board_width; ++c) {
-                int jj = (best_frame_orients[f] & 1) ? (config_.board_width - 1 - c) : c;
-                int ii = (best_frame_orients[f] & 2) ? (config_.board_height - 1 - r) : r;
-                float rx = (jj - (config_.board_width - 1) / 2.0f) * config_.square_size;
-                float ry = (ii - (config_.board_height - 1) / 2.0f) * config_.square_size;
-                problem.AddResidualBlock(
-                    new ceres::AutoDiffCostFunction<ReprojectionCost, 2, 3, 3, 4>(
-                        new ReprojectionCost(all_img[f][r * config_.board_width + c].x, 
-                                            all_img[f][r * config_.board_width + c].y, 
-                                            rx, ry, all_lidar[f].center, config_.K, config_.D, 
-                                            all_lidar[f].ex, all_lidar[f].ey, all_lidar[f].normal)),
-                    new ceres::HuberLoss(1.0), rotation_aa_, translation_, frame_params_[f].data());
-            }
-        }
-        problem.AddResidualBlock(new ceres::AutoDiffCostFunction<OffsetRegularization, 4, 4>(new OffsetRegularization(100.0)),nullptr, frame_params_[f].data());
-
-        for(int k=0; k<2; ++k) {
-            problem.SetParameterLowerBound(frame_params_[f].data(), k, -0.30);
-            problem.SetParameterUpperBound(frame_params_[f].data(), k, 0.30);
-        }
-
-        problem.SetParameterLowerBound(frame_params_[f].data(), 2, -0.15); 
-        problem.SetParameterUpperBound(frame_params_[f].data(), 2, 0.15);
-        problem.SetParameterLowerBound(frame_params_[f].data(), 3, -0.26);  // ~-15 gradi
-        problem.SetParameterUpperBound(frame_params_[f].data(), 3,  0.26);  //  ~15 gradi
-    }
-
-    // Add Horizon Constraint to global rotation
-    if (config_.horizon_weight > 0) {
-        problem.AddResidualBlock(
-            new ceres::AutoDiffCostFunction<HorizonConstraint, 3, 3>(
-                new HorizonConstraint(config_.horizon_weight)),
-            nullptr, rotation_aa_);
-    }
-
-    ceres::Solver::Options opt; opt.linear_solver_type = ceres::DENSE_SCHUR; opt.max_num_iterations = 200;
-    opt.num_threads = 8; ceres::Solver::Summary sum; ceres::Solve(opt, &problem, &sum);
-
-    cv::Rodrigues(cv::Mat(3,1,CV_64F,rotation_aa_), R_);
-    t_ = cv::Mat(3,1,CV_64F,translation_).clone();
-
-    best_frame_orients_ = best_frame_orients;  
-
+    cv::Rodrigues(cv::Mat(3, 1, CV_64F, pose_.data()), R_);
+    t_ = cv::Mat(3, 1, CV_64F, pose_.data() + 3).clone();
     return true;
 }
 
+bool Calibrator::refine(Pose& pose, std::vector<Offsets>& offsets, int excluded_frame) const {
+    ceres::Problem problem;
+    for (size_t f = 0; f < frames_.size(); ++f) {
+        if (selection_[f].candidate < 0 || static_cast<int>(f) == excluded_frame) continue;
+        const LidarBoard& board = frames_[f].candidates[selection_[f].candidate];
+        const int orientation = selection_[f].orientation;
+        for (int r = 0; r < config_.board_height; ++r) {
+            for (int c = 0; c < config_.board_width; ++c) {
+                const int jj = (orientation & 1) ? (config_.board_width - 1 - c) : c;
+                const int ii = (orientation & 2) ? (config_.board_height - 1 - r) : r;
+                const float rx = (jj - (config_.board_width - 1) / 2.0f) * config_.square_size;
+                const float ry = (ii - (config_.board_height - 1) / 2.0f) * config_.square_size;
+                const cv::Point2f& uv = frames_[f].corners[r * config_.board_width + c];
+                problem.AddResidualBlock(
+                    new ceres::AutoDiffCostFunction<ReprojectionCost, 2, 3, 3, 4>(new ReprojectionCost(
+                        uv.x, uv.y, rx, ry, board.center, config_.K, config_.D, board.ex, board.ey, board.normal)),
+                    new ceres::HuberLoss(1.0), pose.data(), pose.data() + 3, offsets[f].data());
+            }
+        }
+        problem.AddResidualBlock(new ceres::AutoDiffCostFunction<OffsetRegularization, 4, 4>(new OffsetRegularization(100.0)),
+                                 nullptr, offsets[f].data());
+        const std::array<double, 4> bounds{0.30, 0.30, 0.15, 0.26};  // m, m, m, rad
+        for (int k = 0; k < 4; ++k) {
+            problem.SetParameterLowerBound(offsets[f].data(), k, -bounds[k]);
+            problem.SetParameterUpperBound(offsets[f].data(), k, bounds[k]);
+        }
+    }
+    if (problem.NumResidualBlocks() == 0) return false;
+
+    if (config_.horizon_weight > 0) {
+        problem.AddResidualBlock(
+            new ceres::AutoDiffCostFunction<HorizonConstraint, 3, 3>(new HorizonConstraint(config_.horizon_weight)),
+            nullptr, pose.data());
+    }
+
+    ceres::Solver::Options options;
+    options.linear_solver_type = ceres::DENSE_SCHUR;
+    options.max_num_iterations = 200;
+    options.num_threads = 4;
+    ceres::Solver::Summary summary;
+    ceres::Solve(options, &problem, &summary);
+    if (!summary.IsSolutionUsable() || summary.termination_type != ceres::CONVERGENCE) {
+        RCLCPP_ERROR(kLogger, "Optimisation failed: %s", summary.BriefReport().c_str());
+        return false;
+    }
+    return true;
+}
+
+std::vector<double> Calibrator::squaredErrors(size_t frame, const Pose& pose, const Offsets& offsets) const {
+    const auto object = objectPoints(frames_[frame].candidates[selection_[frame].candidate], selection_[frame].orientation, offsets);
+    const cv::Mat r = (cv::Mat_<double>(3, 1) << pose[0], pose[1], pose[2]);
+    const cv::Mat t = (cv::Mat_<double>(3, 1) << pose[3], pose[4], pose[5]);
+    std::vector<cv::Point2f> projected;
+    cv::projectPoints(object, r, t, config_.K, config_.D, projected);
+    std::vector<double> errors;
+    errors.reserve(projected.size());
+    for (size_t i = 0; i < projected.size(); ++i) {
+        const cv::Point2f d = projected[i] - frames_[frame].corners[i];
+        errors.push_back(d.dot(d));
+    }
+    return errors;
+}
+
+CalibrationMetrics Calibrator::computeMetrics() const {
+    CalibrationMetrics metrics;
+    metrics.per_frame_rmse.assign(frames_.size(), -1.0);
+    std::vector<double> with_offsets, plain, left_out;
+    std::vector<std::array<double, 6>> estimates;
+    float near = std::numeric_limits<float>::max(), far = 0.0f, low = near, high = -near;
+
+    for (size_t f = 0; f < frames_.size(); ++f) {
+        if (selection_[f].candidate < 0) continue;
+        ++metrics.frames_used;
+
+        const auto fit = squaredErrors(f, pose_, offsets_[f]);
+        const auto raw = squaredErrors(f, pose_);
+        with_offsets.insert(with_offsets.end(), fit.begin(), fit.end());
+        plain.insert(plain.end(), raw.begin(), raw.end());
+        metrics.per_frame_rmse[f] = rootMean(raw);
+        metrics.max_error = std::max(metrics.max_error, std::sqrt(*std::max_element(raw.begin(), raw.end())));
+
+        Pose pose = pose_;
+        auto offsets = offsets_;
+        if (refine(pose, offsets, static_cast<int>(f))) {
+            const auto unseen = squaredErrors(f, pose);
+            left_out.insert(left_out.end(), unseen.begin(), unseen.end());
+            const auto angles = mountingAngles(pose.data());
+            estimates.push_back({angles[0], angles[1], angles[2], pose[3], pose[4], pose[5]});
+        }
+
+        const auto& center = frames_[f].candidates[selection_[f].candidate].center;
+        near = std::min(near, center.y());
+        far = std::max(far, center.y());
+        low = std::min(low, center.z() / center.y());
+        high = std::max(high, center.z() / center.y());
+    }
+    metrics.rmse_with_offsets = rootMean(with_offsets);
+    metrics.rmse = rootMean(plain);
+    metrics.rmse_leave_one_out = rootMean(left_out);
+
+    const double n = static_cast<double>(estimates.size());
+    for (size_t k = 0; k < metrics.std_dev.size() && n > 1; ++k) {
+        double mean = 0.0, sum = 0.0;
+        for (const auto& e : estimates) mean += e[k] / n;
+        for (const auto& e : estimates) sum += (e[k] - mean) * (e[k] - mean);
+        metrics.std_dev[k] = std::sqrt(sum * (n - 1.0) / n);
+    }
+
+    auto warn = [&](const char* format, auto... values) {
+        char text[256];
+        std::snprintf(text, sizeof(text), format, values...);
+        metrics.warnings.emplace_back(text);
+    };
+    if (metrics.frames_used < 10) warn("only %d frames used, at least 10 are needed", metrics.frames_used);
+    if (far < 2.0f * near) warn("board distances between %.1f and %.1f m: cover at least a factor of 2 (e.g. 2 to 8 m)", near, far);
+    if (high - low < 0.2f) warn("the board is always at a similar height (%.0f deg of spread): pitch and ty cannot be separated",
+                                (std::atan(high) - std::atan(low)) * 180.0 / M_PI);
+    if (metrics.std_dev[0] > 0.3) warn("pitch is uncertain by %.2f deg", metrics.std_dev[0]);
+    if (metrics.std_dev[4] > 0.02) warn("ty is uncertain by %.1f cm", metrics.std_dev[4] * 100.0);
+    if (metrics.rmse > 3.0 * std::max(metrics.rmse_with_offsets, 1.0))
+        warn("the per-frame offsets hide most of the error (%.1f px with, %.1f px without)", metrics.rmse_with_offsets, metrics.rmse);
+    return metrics;
+}
+
+LidarBoard Calibrator::selectedBoard(size_t frame) const {
+    if (frame >= selection_.size() || selection_[frame].candidate < 0) return {};
+    return frames_[frame].candidates[selection_[frame].candidate];
+}
 
 void Calibrator::projectPointsDebug(
-    const pcl::PointCloud<pcl::PointXYZI>::Ptr cloud,
+    const pcl::PointCloud<pcl::PointXYZI>::Ptr& cloud,
     cv::Mat& image,
     double frame_rmse,
-    const LidarBoard& board)
+    const LidarBoard& board) const
 {
     if (R_.empty() || t_.empty() || !cloud || cloud->empty()) return;
 
@@ -626,96 +723,44 @@ void Calibrator::projectPointsDebug(
     }
 }
 
-CalibrationMetrics Calibrator::computeMetrics(
-    const std::vector<std::vector<cv::Point2f>>& image_points,
-    const std::vector<LidarBoard>& all_lidar)
-{
-    CalibrationMetrics metrics = {0.0, 0.0, 0, {}};
-    if (R_.empty() || t_.empty()) return metrics;
+bool Calibrator::saveResults(const std::string& path, const CalibrationMetrics& metrics, const std::string& source) const {
+    std::ofstream out(path);
+    if (!out) return false;
 
-    cv::Mat rvec;
-    cv::Rodrigues(R_, rvec);
-    double total_err = 0.0;
-    int    total_pts = 0;
-
-    for (size_t f = 0; f < image_points.size(); ++f) {
-        // Skip frames not used by the solver or with wrong corner count
-        if (f >= best_frame_orients_.size())          continue;
-        if (best_frame_orients_[f] == -1)             continue;
-        if (image_points[f].size() !=
-            (size_t)(config_.board_width * config_.board_height)) continue;
-
-        const int orient = best_frame_orients_[f];
-        const float dx = frame_params_[f][0], dy = frame_params_[f][1];
-        const float dz = frame_params_[f][2], da = frame_params_[f][3];
-        const float ca = std::cos(da), sa = std::sin(da);
-
-        std::vector<cv::Point3f> obj;
-        obj.reserve(config_.board_width * config_.board_height);
-
-        for (int r = 0; r < config_.board_height; ++r) {
-            for (int c = 0; c < config_.board_width; ++c) {
-                int jj = (orient & 1) ? (config_.board_width  - 1 - c) : c;
-                int ii = (orient & 2) ? (config_.board_height - 1 - r) : r;
-                float rx = (jj - (config_.board_width  - 1) / 2.0f) * config_.square_size;
-                float ry = (ii - (config_.board_height - 1) / 2.0f) * config_.square_size;
-                float lx = rx * ca - ry * sa + dx;
-                float ly = rx * sa + ry * ca + dy;
-                Eigen::Vector3f p = all_lidar[f].center
-                                  + lx * all_lidar[f].ex
-                                  + ly * all_lidar[f].ey
-                                  + dz * all_lidar[f].normal;
-                obj.push_back(cv::Point3f(p.x(), p.y(), p.z()));
-            }
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    const auto list = [](const cv::Mat& m) {
+        std::ostringstream text;
+        text << std::setprecision(9) << "[";
+        for (int i = 0; i < static_cast<int>(m.total()); ++i) {
+            // std::showpoint: every element must be a double for the ROS parameter parser
+            text << (i ? ", " : "") << std::showpoint << m.at<double>(i / m.cols, i % m.cols);
         }
+        return text.str() + "]";
+    };
+    const auto angles = mountingAngles(pose_.data());
 
-        std::vector<cv::Point2f> proj;
-        cv::projectPoints(obj, rvec, t_, config_.K, config_.D, proj);
-
-        double frame_err = 0.0;
-        for (size_t k = 0; k < obj.size(); ++k) {
-            double ex = proj[k].x - image_points[f][k].x;
-            double ey = proj[k].y - image_points[f][k].y;
-            frame_err += ex * ex + ey * ey;
-        }
-        double frame_rmse = std::sqrt(frame_err / obj.size());
-
-        total_err += frame_err;
-        total_pts += (int)obj.size();
-        metrics.max_error_pixels = std::max(metrics.max_error_pixels, frame_rmse);
-        metrics.per_frame_rmse.push_back(frame_rmse);
-        metrics.successful_frames++;
-    }
-
-    if (total_pts > 0)
-        metrics.rmse_pixels = std::sqrt(total_err / total_pts);
-
-    return metrics;
+    out << "# LiDAR to camera extrinsics: P_camera = R * P_lidar + t\n"
+        << "# Camera: optical frame (x right, y down, z forward). LiDAR: x right, y forward, z up.\n"
+        << "/**:\n  ros__parameters:\n"
+        << "    extrinsic_rotation: " << list(R_) << "  # row-major\n"
+        << "    extrinsic_translation: " << list(t_) << "  # m\n"
+        << "    calibration_info:\n"
+        << "      date: \"" << std::put_time(&local, "%Y-%m-%d %H:%M") << "\"\n"
+        << "      source: \"" << source << "\"\n"
+        << "      image_size: [" << config_.image_size.width << ", " << config_.image_size.height << "]\n"
+        << "      camera_matrix: " << list(config_.K) << "\n"
+        << std::fixed << std::setprecision(4)
+        << "      pitch_yaw_roll_deg: [" << angles[0] << ", " << angles[1] << ", " << angles[2] << "]\n"
+        << "      std_pitch_yaw_roll_deg: [" << metrics.std_dev[0] << ", " << metrics.std_dev[1] << ", " << metrics.std_dev[2] << "]\n"
+        << "      std_translation_m: [" << metrics.std_dev[3] << ", " << metrics.std_dev[4] << ", " << metrics.std_dev[5] << "]\n"
+        << "      rmse_px: " << metrics.rmse << "\n"
+        << "      rmse_leave_one_out_px: " << metrics.rmse_leave_one_out << "\n"
+        << "      rmse_with_offsets_px: " << metrics.rmse_with_offsets << "\n"
+        << "      max_error_px: " << metrics.max_error << "\n"
+        << "      frames_used: " << metrics.frames_used << "\n";
+    for (const auto& warning : metrics.warnings) out << "# WARNING: " << warning << "\n";
+    out.close();
+    return !out.fail();
 }
-
-
-void Calibrator::saveResults(const std::string& path, const CalibrationMetrics& metrics) {
-    std::ofstream ofs(path);
-    if (!ofs.is_open()) return;
-
-    ofs << "extrinsic_calibration:\n";
-    ofs << "  rotation_matrix: [" 
-        << R_.at<double>(0,0) << ", " << R_.at<double>(0,1) << ", " << R_.at<double>(0,2) << ", "
-        << R_.at<double>(1,0) << ", " << R_.at<double>(1,1) << ", " << R_.at<double>(1,2) << ", "
-        << R_.at<double>(2,0) << ", " << R_.at<double>(2,1) << ", " << R_.at<double>(2,2) << "]\n";
-
-    ofs << "  translation_vector: [" 
-        << t_.at<double>(0) << ", " << t_.at<double>(1) << ", " << t_.at<double>(2) << "]\n";
-
-    cv::Mat rvec; cv::Rodrigues(R_, rvec);
-    ofs << "  rodrigues_vector: [" 
-        << rvec.at<double>(0) << ", " << rvec.at<double>(1) << ", " << rvec.at<double>(2) << "]\n";
-
-    ofs << "metrics:\n";
-    ofs << "  rmse_px: " << metrics.rmse_pixels << "\n";
-    ofs << "  max_err_px: " << metrics.max_error_pixels << "\n";
-    ofs << "  frames_used: " << metrics.successful_frames << "\n";
-
-    ofs.close();
-}
-

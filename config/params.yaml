@@ -14,7 +14,9 @@ lidar_camera_calibration:
     cluster_tolerance: 0.08    
     min_cluster_size: 50       
     max_cluster_size: 2000     
-    horizon_weight: 1000000.0    
+    # Prior on a level mounting: 1 deg of tilt costs horizon_weight * 0.0175. Do not raise it to force
+    # pitch and roll to zero: the real tilt would end up in the translation.
+    horizon_weight: 100.0
 
     # LiDAR ROI (meters)
     roi_x_min: -2.5
@@ -26,7 +28,9 @@ lidar_camera_calibration:
 
     save_debug_data: true
 
-    # ZED2i specific calibration from CameraInfo (960x540)
+    # ZED2i left camera, from CameraInfo. The snapshots must have this resolution.
+    image_width: 960
+    image_height: 540
     camera_matrix: [996.8521118164062, 0.0, 482.9448547363281, 
                     0.0, 996.8521118164062, 261.7842712402344, 
                     0.0, 0.0, 1.0]
@@ -38,6 +42,5 @@ lidar_camera_calibration:
     ransac_pose_rotation_threshold: 0.3
     ransac_pose_translation_threshold: 0.3
     ransac_pose_min_inliers: 3
-    ransac_pose_iterations: 500
     pnp_max_reprojection_error: 8.0
 
