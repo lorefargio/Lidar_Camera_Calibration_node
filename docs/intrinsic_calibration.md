@@ -22,10 +22,10 @@ sudo apt install ros-humble-camera-calibration
 ### Step 2: Run the Calibrator
 With your ZED2i node running and publishing to `/zed/zed_node/rgb/color/rect/image`, run:
 ```bash
-ros2 run camera_calibration cameracalibrator --size 9x6 --square 0.05 --ros-args -r image:=/zed/zed_node/rgb/color/rect/image
+ros2 run camera_calibration cameracalibrator --size 10x7 --square 0.025 --ros-args -r image:=/zed/zed_node/rgb/color/rect/image
 ```
 *   `--size`: Number of internal corners (width x height).
-*   `--square`: Size of one square in meters (e.g., 0.05 for 5cm).
+*   `--square`: Size of one square in meters (0.025 for the board in `config/params.yaml`).
 
 ### Step 3: Capture Poses
 Move the checkerboard in the camera's FOV until the bars (X, Y, Size, Skew) in the UI turn green.
@@ -40,4 +40,4 @@ Once the "CALIBRATE" button becomes active:
 3.  Click **COMMIT**. This will send the new calibration to the ZED2i node, which will then publish it on the `/zed/zed_node/rgb/color/rect/camera_info` topic.
 
 ## 4. Why this is critical for Fusion
-The LiDAR projection is extremely sensitive to the Principal Point ($c_x, c_y$). An error of just 5 pixels in the intrinsics can lead to a 10-15cm misalignment of the LiDAR points at a distance of 10 meters, making the fusion useless for autonomous racing.
+The LiDAR projection is extremely sensitive to the Principal Point ($c_x, c_y$). With $f \approx 1000$ px, an error of 5 pixels is a 5 cm misalignment at 10 meters.

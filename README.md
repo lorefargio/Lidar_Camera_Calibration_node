@@ -1,6 +1,8 @@
 # LiDAR-Camera Calibration Node (Formula Student)
 
-This package provides a professional-grade calibration tool for the **Hesai Pandar40P** LiDAR and **ZED2i** Stereo Camera. Optimized for **ROS2 Humble**, it utilizes non-linear optimization (Ceres Solver) and intensity-based filtering to achieve the sub-centimeter accuracy required for autonomous racing.
+Extrinsic calibration of a **Hesai Pandar40P** LiDAR and a **ZED2i** camera with a checkerboard, for **ROS2 Humble**. The board is found in the LiDAR scan by intensity and size, the pose is refined with Ceres. The calibration is offline, from saved snapshots.
+
+> **Status of the extrinsics.** [`config/extrinsics.yaml`](config/extrinsics.yaml) is the only copy used by the LiDAR and fusion nodes. It is provisional: it was estimated from the cones of the April bag because the May snapshots, all between 2.2 and 3.1 m, do not determine pitch and vertical translation. A new acquisition following the [Recording Protocol](docs/recording_guide.md) is needed.
 
 ---
 
@@ -14,14 +16,14 @@ This README serves as a quick-start hub. For deep dives into specific topics, re
 ---
 
 ## Node Architecture
-The calibration node processes camera images and LiDAR point clouds synchronously to estimate the extrinsic transformation matrix $T_{\text{lidar}}^{\text{camera}}$.
+The calibration node processes pairs of images and point clouds to estimate the extrinsic transformation matrix $T_{\text{lidar}}^{\text{camera}}$.
 
 ```mermaid
 flowchart TD
-    subgraph Input ["Input Data - Offline or Live"]
-        PNG["Camera Images - .png or sensor_msgs/Image"]
-        PCD["LiDAR Point Clouds - .pcd or sensor_msgs/PointCloud2"]
-        Info["Camera Info - sensor_msgs/CameraInfo"]
+    subgraph Input ["Snapshots"]
+        PNG["Camera Images - .png"]
+        PCD["LiDAR Point Clouds - .pcd"]
+        Info["Camera matrix and image size - params.yaml"]
     end
 
     subgraph Preprocessing ["Sensor Data Preprocessing"]
@@ -45,11 +47,11 @@ flowchart TD
     subgraph Optimization ["Extrinsic Optimization Engine via Ceres"]
         PnP["Multi-Rotation SolvePnP - 4 candidate orientations"]
         PoseRansac["Pose RANSAC - Find consensus global R, t"]
-        CeresOpt["Ceres Global Non-Linear Solver - Huber Loss, Horizon and Regularization Constraints"]
+        CeresOpt["Ceres Global Non-Linear Solver - Huber Loss, soft prior on a level mounting"]
     end
 
     subgraph Output ["Calibration Output"]
-        Metrics["Compute RMSE and Reprojection Metrics"]
+        Metrics["RMSE, leave-one-out error, uncertainty and coverage warnings"]
         YAML["Save extrinsic results - calibration_results.yaml"]
         Proj["Generate visual verification images - debug/projections/"]
     end
@@ -97,7 +99,7 @@ Instead of recording high-volume rosbags, use our interactive tool to capture pe
     ```
 3.  **Capture Strategy:** 
     *   Follow the **"3-Second Rule"**: Hold the board still for 3 seconds before capturing to ensure sensor synchronization.
-    *   Satisfy the **"Coverage Matrix"**: Capture 15-20 poses covering center-close, all four corners of the image, and various tilts.
+    *   Satisfy the **"Coverage Matrix"**: 15-20 poses at 2, 4, 6 and 8 m, at different heights and tilts.
 4.  **Output:** Snapshots are saved in `calibration_snapshots_YYYYMMDD_HHMMSS/`.
 
 ### Phase 3: Batch Calibration (Offline Mode)
@@ -107,19 +109,16 @@ Run the calibration node on your captured snapshots. This mode allows for repeat
     ```bash
     ros2 launch lidar_camera_calibration calibration.launch.py snapshot_dir:=path/to/your/snapshots/
     ```
-    Alternatively, using `ros2 run`:
-    ```bash
-    ros2 run lidar_camera_calibration calibration_node --ros-args -p snapshot_dir:=path/to/your/snapshots/
-    ```
-2.  **Processing:** The node uses **Intensity-Based Filtering** to isolate the board from asphalt noise and **Ceres Solver** for global non-linear refinement.
-3.  **Result:** A `calibration_results.yaml` file is generated with your final transformation matrices.
+2.  **Result:** `output_file` (default `calibration_results.yaml`) is a ROS parameter file with the matrices, their uncertainty and the errors. The exit code is not zero if the calibration failed.
 
-### Phase 4: Validation & Performance Grading
-1.  **Check RMSE:** The terminal will display the Root Mean Square Error. Refer to the [Metrics Guide](docs/metrics_guide.md) for grading:
-    *   **< 1.5 px:** Platinum (Excellent)
-    *   **1.5 - 3.0 px:** Competition Ready
-    *   **> 5.0 px:** Recalibrate Required
-2.  **Visual Proof:** Verify the projections generated inside `debug/projections/`.
+### Phase 4: Validation
+1.  **Read the warnings** at the end of the output: they tell which parameters the snapshots do not determine.
+2.  **Check the errors**: use the RMSE and the leave-one-out error, not the residual with offsets. See the [Metrics Guide](docs/metrics_guide.md).
+3.  **Look at the projections** in `debug/projections/`.
+4.  **Adopt it:** copy the file over `config/extrinsics.yaml` and rebuild, or try it first with
+    ```bash
+    ros2 launch lidar_camera_fusion fusion_lidar_zero_copy.launch.py extrinsics_file:=calibration_results.yaml bag:=<bag>
+    ```
 
 ---
 
@@ -147,9 +146,8 @@ Parameters are defined in `config/params.yaml`.
 *   `ransac_pose_rotation_threshold`: Rotation similarity tolerance for snapshot consensus (`0.3` rad).
 *   `ransac_pose_translation_threshold`: Translation similarity tolerance for snapshot consensus (`0.3` m).
 *   `ransac_pose_min_inliers`: Minimum number of consistent frames for global consensus (`3`).
-*   `ransac_pose_iterations`: Number of RANSAC iterations for finding optimal initial pose (`500`).
 *   `pnp_max_reprojection_error`: Max reprojection error to accept a candidate snapshot PnP pose (`8.0` px).
-*   `horizon_weight`: Weight for aligning LiDAR Z-axis with Camera Y-axis in optimization (`1000000.0`).
+*   `horizon_weight`: Weight of the prior on a level mounting (`100.0`). It only decides what the data does not. A very large value (it was `1000000.0`) forces pitch and roll to zero and moves the real tilt into the translation.
 
 ---
 
