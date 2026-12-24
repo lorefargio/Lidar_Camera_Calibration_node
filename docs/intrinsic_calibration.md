@@ -20,9 +20,9 @@ sudo apt install ros-humble-camera-calibration
 ```
 
 ### Step 2: Run the Calibrator
-With your ZED2i node running and publishing to `/zed/zed_node/rgb/color/rect/image`, run:
+The ZED driver already applies its factory calibration to the `rect` image, so use the **raw** one. Check its name with `ros2 topic list`: it changes with the version of `zed_wrapper`.
 ```bash
-ros2 run camera_calibration cameracalibrator --size 10x7 --square 0.025 --ros-args -r image:=/zed/zed_node/rgb/color/rect/image
+ros2 run camera_calibration cameracalibrator --size 10x7 --square 0.025 --no-service-check --ros-args -r image:=<raw image topic>
 ```
 *   `--size`: Number of internal corners (width x height).
 *   `--square`: Size of one square in meters (0.025 for the board in `config/params.yaml`).
@@ -37,7 +37,9 @@ Move the checkerboard in the camera's FOV until the bars (X, Y, Size, Skew) in t
 Once the "CALIBRATE" button becomes active:
 1.  Click **CALIBRATE**. The tool will calculate the $K$ matrix and $D$ coefficients.
 2.  Click **SAVE**. The results will be stored in `/tmp/calibrationdata.tar.gz`.
-3.  Click **COMMIT**. This will send the new calibration to the ZED2i node, which will then publish it on the `/zed/zed_node/rgb/color/rect/camera_info` topic.
+3.  Compare the result with the raw `CameraInfo`: if they agree, keep the factory calibration.
+
+`COMMIT` does not work: the ZED driver has no service to receive a calibration. The matrix in `config/params.yaml` must be the one of the image the snapshots contain, that is the `CameraInfo` of the `rect` image.
 
 ## 4. Why this is critical for Fusion
 The LiDAR projection is extremely sensitive to the Principal Point ($c_x, c_y$). With $f \approx 1000$ px, an error of 5 pixels is a 5 cm misalignment at 10 meters.

@@ -10,7 +10,7 @@ The node reports three errors, in pixels. Only the last two describe the quality
 
 The LiDAR cannot see the printed corners: the position of the board along its own plane is uncertain by a few
 centimetres, and the optimisation gives every frame an offset to absorb it. These offsets also absorb errors of the
-extrinsics. Example, snapshots of 2 May 2026: 1.35 px with offsets, 9.2 px without, 9.9 px leave-one-out. The value
+extrinsics. Example, snapshots of 2 May 2026: 1.35 px with offsets, 8.8 px without, 9.4 px leave-one-out. The value
 of about 1.4 px in the thesis is the first one.
 
 ## Interpretation

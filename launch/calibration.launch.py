@@ -28,14 +28,20 @@ def generate_launch_description():
         description='Where to save the extrinsics, as a ROS parameter file'
     )
 
+    raw_image_topic_cmd = DeclareLaunchArgument(
+        'raw_image_topic',
+        default_value='/zed/zed_node/rgb/color/raw/image',
+        description='Image before rectification, for the intrinsic calibration'
+    )
+
     # 1. Intrinsic Calibration Mode
     intrinsic_calibration_node = Node(
         package='camera_calibration',
         executable='cameracalibrator',
         name='cameracalibrator',
         condition=IfCondition(LaunchConfiguration('perform_intrinsic')),
-        arguments=['--size', '10x7', '--square', '0.025'],
-        remappings=[('image', '/zed/zed_node/rgb/color/rect/image')]
+        arguments=['--size', '10x7', '--square', '0.025', '--no-service-check'],
+        remappings=[('image', LaunchConfiguration('raw_image_topic'))]
     )
 
     # 2. Extrinsic Calibration Mode
@@ -58,6 +64,7 @@ def generate_launch_description():
         perform_intrinsic_cmd,
         snapshot_dir_cmd,
         output_file_cmd,
+        raw_image_topic_cmd,
         intrinsic_calibration_node,
         extrinsic_calibration_node
     ])

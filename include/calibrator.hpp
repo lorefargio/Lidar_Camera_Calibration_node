@@ -43,7 +43,7 @@ struct CalibrationConfig {
     int max_cluster_size = 2000;
     double intensity_threshold = 9.0;        ///< Intensity of the white squares.
     double intensity_segmentation_threshold = 8.0; ///< Points below this intensity are discarded.
-    bool use_intensity_refinement = true;    ///< Intensity-weighted board centre.
+    bool use_intensity_refinement = false;    ///< Intensity-weighted board centre.
     double horizon_weight = 100.0;           ///< Prior on a level mounting: 1 deg of tilt costs weight * 0.0175.
 
     double roi_x_min = -2.5, roi_x_max = 2.5;
