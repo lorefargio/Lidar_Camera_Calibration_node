@@ -33,5 +33,5 @@ LiDAR and Camera data are often not perfectly hardware-synced.
 
 ## 4. Ground-Level Specific Advice
 Since your objects (cones) are on the ground:
-*   Ensure at least 5 of your calibration poses have the board **touching the ground**. 
+*   In the poses "near the ground" of the table, one for each distance up to 6 m, the board must **touch the ground**.
 *   Together with the raised ones, they determine the "Pitch" angle ($X$-axis rotation).

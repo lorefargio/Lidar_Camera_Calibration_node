@@ -28,8 +28,8 @@ flowchart TD
 
     subgraph Preprocessing ["Sensor Data Preprocessing"]
         subgraph ImageProc ["Camera Pipeline"]
-            DetectChess["Find Chessboard Corners - cv::findChessboardCorners"]
-            Subpixel["Subpixel Refinement - cv::cornerSubPix"]
+            DetectChess["Find Chessboard Corners - cv::findChessboardCornersSB"]
+            Subpixel["Only if SB fails: cv::findChessboardCorners and cv::cornerSubPix"]
         end
 
         subgraph LidarProc ["LiDAR Pipeline"]
@@ -39,20 +39,20 @@ flowchart TD
             PlaneFit["RANSAC Plane Fitting - pcl::SACMODEL_PLANE"]
             PCA["PCA Local Board Coordinate System - ex, ey, normal"]
             DimCheck["Dimension Check - tgt_w, tgt_h with 10% tolerance"]
-            Centroid["Refine Center via Intensity-Weighted Centroid"]
+            Centroid["Optional: Intensity-Weighted Center - use_intensity_refinement"]
             GenCorners["Generate Expected 3D Corner Grid"]
         end
     end
 
     subgraph Optimization ["Extrinsic Optimization Engine via Ceres"]
         PnP["Multi-Rotation SolvePnP - 4 candidate orientations"]
-        PoseRansac["Pose RANSAC - Find consensus global R, t"]
+        PoseRansac["Pose consensus - Every hypothesis is tried"]
         CeresOpt["Ceres Global Non-Linear Solver - Huber Loss, soft prior on a level mounting"]
     end
 
     subgraph Output ["Calibration Output"]
         Metrics["RMSE, leave-one-out error, uncertainty and coverage warnings"]
-        YAML["Save extrinsic results - calibration_results.yaml"]
+        YAML["Save extrinsic results - extrinsics.yaml"]
         Proj["Generate visual verification images - debug/projections/"]
     end
 
@@ -109,7 +109,7 @@ Run the calibration node on your captured snapshots. This mode allows for repeat
     ```bash
     ros2 launch lidar_camera_calibration calibration.launch.py snapshot_dir:=path/to/your/snapshots/
     ```
-2.  **Result:** `output_file` (default `calibration_results.yaml`) is a ROS parameter file with the matrices, their uncertainty and the errors. The exit code is not zero if the calibration failed.
+2.  **Result:** `output_file` (default `extrinsics.yaml`, in the current folder) is a ROS parameter file with the matrices, their uncertainty and the errors. The exit code is not zero if the calibration failed.
 
 ### Phase 4: Validation
 1.  **Read the warnings** at the end of the output: they tell which parameters the snapshots do not determine.
@@ -117,7 +117,7 @@ Run the calibration node on your captured snapshots. This mode allows for repeat
 3.  **Look at the projections** in `debug/projections/`.
 4.  **Adopt it:** copy the file over `config/extrinsics.yaml` and rebuild, or try it first with
     ```bash
-    ros2 launch lidar_camera_fusion fusion_lidar_zero_copy.launch.py extrinsics_file:=calibration_results.yaml bag:=<bag>
+    ros2 launch lidar_camera_fusion fusion_lidar_zero_copy.launch.py extrinsics_file:=$PWD/extrinsics.yaml bag:=<bag>
     ```
 
 ---
@@ -136,6 +136,7 @@ Parameters are defined in `config/params.yaml`.
 ### LiDAR Preprocessing & ROI
 *   `intensity_threshold`: Minimum intensity for checkerboard white squares (`9.0`).
 *   `intensity_segmentation_threshold`: Intensity threshold to filter background points (`8.0`).
+*   `use_intensity_refinement`: Moves the centre of the board to the intensity-weighted centroid (`false`: on the May snapshots it makes the error larger).
 *   `cluster_tolerance`: Max distance between points in Euclidean Clustering (`0.08`).
 *   `min_cluster_size` / `max_cluster_size`: Point count limits for the board cluster (`50` / `2000`).
 *   `roi_x_min` / `roi_x_max` / `roi_y_min` / `roi_y_max` / `roi_z_min` / `roi_z_max`: 3D bounding box for LiDAR filtering.

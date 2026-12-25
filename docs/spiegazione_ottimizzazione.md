@@ -14,7 +14,7 @@ Per "fondere" questi dati (es. colorare i punti del LiDAR o sapere a che distanz
 * **Rotazione ($R$):** Come è orientata la telecamera rispetto al LiDAR.
 * **Traslazione ($t$):** La distanza fisica ($x, y, z$) tra i centri dei due sensori.
 
-Insieme, formano una matrice di transformação $T$:
+Insieme, formano una matrice di trasformazione $T$:
 $$T = \begin{bmatrix} R & t \\ 0 & 1 \end{bmatrix}$$
 
 Il nostro obiettivo è trovare la $R$ e la $t$ migliori possibili usando una serie di "scatti" (frame) in cui entrambi i sensori vedono una **scacchiera di calibrazione**.
@@ -47,11 +47,11 @@ L'ottimizzatore risolve il problema minimizzando una **Funzione di Costo** (cost
 flowchart TD
     Cost["Funzione di Costo Totale (da minimizzare)"] --> E_rep["1. Errore di Riproiezione (Huber Loss)"]
     Cost --> E_reg["2. Regolarizzazione degli Offset (L2)"]
-    Cost --> E_hor["3. Vincolo dell'Orizzonte (Fisico)"]
+    Cost --> E_hor["3. Vincolo dell'Orizzonte (debole)"]
     
     E_rep --> |Obiettivo| Obj1["Allineare pixel reali e punti 3D proiettati"]
     E_reg --> |Obiettivo| Obj2["Non permettere alla scacchiera di muoversi troppo"]
-    E_hor --> |Obiettivo| Obj3["Garantire coerenza fisica sull'asse Z/Y"]
+    E_hor --> |Obiettivo| Obj3["Decidere rollio e beccheggio solo dove i dati non bastano"]
 ```
 
 ### 1. L'Errore di Riproiezione (Reprojection Error)
@@ -70,12 +70,12 @@ Se lasciassimo l'ottimizzatore libero di modificare i parametri della scacchiera
 Per evitare questo, aggiungiamo una penale (regolarizzazione): **più gli offset locali si allontanano da zero, più la funzione di costo aumenta**. In questo modo, forziamo l'ottimizzatore a fidarsi della misura iniziale del LiDAR, concedendo solo piccolissime correzioni (limitate via codice a $\pm 30\text{ cm}$ per il piano, $\pm 15\text{ cm}$ in profondità e $\pm 15^{\circ}$ in rotazione).
 
 ### 3. Vincolo dell'Orizzonte (Horizon Constraint)
-Questo è un trucco ingegneristico geniale che sfrutta una **conoscenza a priori fisica**:
-Sappiamo che sia il LiDAR che la telecamera sono montati "dritti" sulla macchina. Di conseguenza:
+Questo termine usa una **conoscenza a priori fisica**:
+sappiamo che sia il LiDAR che la telecamera sono montati quasi "dritti" sulla macchina. Di conseguenza:
 * L'asse $Z$ del LiDAR punta verso l'alto.
 * L'asse $Y$ della telecamera (in convenzione OpenCV) punta verso il basso.
 
-L'ottimizzatore penalizza le rotazioni $R$ in cui l'asse $Z$ del LiDAR proiettato non si allinea perfettamente con l'asse $-Y$ della telecamera. Questo vincolo stabilizza drasticamente la stima di **rollio** e **beccheggio** (pitch e roll), rendendo la calibrazione molto più robusta al rumore.
+L'ottimizzatore penalizza le rotazioni $R$ in cui l'asse $Z$ del LiDAR proiettato non si allinea perfettamente con l'asse $-Y$ della telecamera. Il peso (`horizon_weight`, 100) è **volutamente basso**: il vincolo decide **rollio** e **beccheggio** solo quando i dati non li determinano. Nella prima versione valeva 1.000.000: azzerava i due angoli e spostava l'inclinazione reale nella traslazione. A stabilizzare la stima devono essere le pose della scacchiera, a distanze e altezze diverse.
 
 ---
 
@@ -83,7 +83,7 @@ L'ottimizzatore penalizza le rotazioni $R$ in cui l'asse $Z$ del LiDAR proiettat
 
 Per trovare la $R$ e la $t$ che minimizzano l'errore totale, il codice usa **Ceres Solver** (una libreria sviluppata da Google per problemi di ottimizzazione non lineare di grandi dimensioni).
 
-* **Inizializzazione**: Prima di ottimizzare, il codice effettua un calcolo grezzo iniziale usando **solvePnP** (un algoritmo geometrico standard) e un ciclo **RANSAC** per scartare i frame errati (outlier) e trovare una stima di partenza decente.
+* **Inizializzazione**: Prima di ottimizzare, il codice effettua un calcolo grezzo iniziale usando **solvePnP** (un algoritmo geometrico standard) e una ricerca del **consenso** tra i frame, che prova tutte le ipotesi (sono poche), per scartare i frame errati (outlier) e trovare una stima di partenza decente.
 * **Discesa del Gradiente (Levenberg-Marquardt)**: Ceres parte dalla stima iniziale e "cammina" nella direzione in cui l'errore diminuisce più rapidamente (pensa a una pallina che rotola lungo una valle fino al punto più basso).
 * **Huber Loss (Funzione di Perdita Robusta)**: Invece di usare i minimi quadrati classici (che amplificano gli errori grandi), per l'errore di riproiezione si usa la *Huber Loss*. Se un angolo viene rilevato molto male (ad esempio per via di un riflesso o di un'ombra), la Huber Loss limita l'impatto di questo errore "attenuandolo", impedendo che un singolo dato errato rovini l'intera calibrazione.
 
@@ -100,13 +100,13 @@ Ecco le domande più probabili che la commissione o il correlatore potrebbero fa
 > **Risposta:** "L'errore di riproiezione misura la distanza in pixel tra il punto in cui ci aspettiamo di vedere un corner 3D proiettato sull'immagine (calcolato tramite le nostre matrici di calibrazione) e il punto in cui la telecamera lo ha effettivamente rilevato. È la metrica standard perché quantifica direttamente l'accuratezza geometrica della nostra calibrazione nel dominio dell'immagine. Va calcolato con un'unica trasformazione per tutti i frame e, meglio ancora, su frame non usati nella stima (leave-one-out): il residuo dopo gli offset per-frame, circa 1,4 px, non misura la qualità degli estrinseci."
 
 ### D3: Cos'è il Vincolo dell'Orizzonte (Horizon Constraint) e perché lo avete inserito?
-> **Risposta:** "È un vincolo geometrico basato sul montaggio fisico dei sensori sulla vettura. Entrambi sono montati in posizione verticale eretta, il che significa che l'asse verticale del LiDAR (Z) deve coincidere con l'asse verticale invertito della camera (-Y). Inserire questo vincolo nella funzione di costo impedisce all'ottimizzatore di convergere verso soluzioni matematicamente valide per la riproiezione ma fisicamente assurde (ad esempio inclinando troppo la stima della telecamera), stabilizzando la rotazione globale in rollio e beccheggio."
+> **Risposta:** "È un vincolo geometrico basato sul montaggio fisico dei sensori sulla vettura. Entrambi sono montati quasi in verticale, quindi l'asse verticale del LiDAR (Z) è vicino all'asse verticale invertito della camera (-Y). Il peso è basso: il vincolo aiuta l'ottimizzatore solo quando le pose della scacchiera non bastano a determinare rollio e beccheggio, senza imporli. Con un peso molto alto, come nella prima versione, i due angoli venivano forzati a zero e l'errore finiva nella traslazione."
 
 ### D4: Perché usate la Huber Loss invece di una normale somma dei quadrati degli errori?
 > **Risposta:** "La classica somma dei quadrati (L2) è estremamente sensibile ai valori anomali (outliers). Se in un frame un angolo viene rilevato male a causa di un'ombra o di distorsione, l'errore al quadrato diventa enorme e devia l'intera ottimizzazione. La Huber Loss si comporta come un errore quadratico per piccoli scostamenti (dove vogliamo precisione), ma diventa lineare per errori grandi. Questo limita l'influenza delle misure errate, rendendo l'ottimizzazione robusta e stabile."
 
 ### D5: Come avete inizializzato i parametri prima di darli in pasto a Ceres?
-> **Risposta:** "L'ottimizzazione non lineare ha bisogno di una buona stima iniziale per evitare di cadere in minimi locali errati. Nel nostro codice, eseguiamo prima un algoritmo PnP (Perspective-n-Point) provando le diverse orientazioni simmetriche della scacchiera per ogni frame. Poi applichiamo un algoritmo RANSAC tra le pose calcolate per trovare il set di frame più coerenti tra loro e calcolare una stima iniziale globale robusta di rotazione e traslazione. Solo a quel punto avviamo la minimizzazione globale con Ceres."
+> **Risposta:** "L'ottimizzazione non lineare ha bisogno di una buona stima iniziale per evitare di cadere in minimi locali errati. Nel nostro codice, eseguiamo prima un algoritmo PnP (Perspective-n-Point) provando le diverse orientazioni simmetriche della scacchiera per ogni frame. Poi confrontiamo tra loro tutte le pose calcolate (come un RANSAC, ma senza estrazione casuale perché le ipotesi sono poche) e teniamo quella su cui concorda il maggior numero di frame: è la stima iniziale di rotazione e traslazione. Solo a quel punto avviamo la minimizzazione globale con Ceres."
 
 ### D6: Qual è il vantaggio pratico di usare Ceres Solver rispetto ad altri metodi?
 > **Risposta:** "Ceres Solver è una libreria industriale molto efficiente che implementa algoritmi come Levenberg-Marquardt con supporto per la derivazione automatica (AutoDiff). Questo ci permette di calcolare i gradienti esatti della nostra complessa funzione di costo (che include proiezioni prospettiche e distorsioni lenti) senza dover calcolare a mano le derivate parziali (Jacobiani), garantendo una convergenza rapida e numericamente stabile in pochi millisecondi."

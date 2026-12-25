@@ -1,6 +1,7 @@
 # Board calibration of 2 May 2026 (calibration_snapshots_20260502_153550), horizon_weight 100. For reference only.
 # It does not fit the April bag (1% of the clusters fall on their mask): the boards were all between
 # 2.2 and 3.1 m, so pitch (1.6 +- 1.3 deg) and vertical translation (+- 6 cm) are not determined.
+# Computed with use_intensity_refinement on. With it off, as in params.yaml now, the errors are 8.8 px and 9.4 px leave-one-out.
 # LiDAR to camera extrinsics: P_camera = R * P_lidar + t
 # Camera: optical frame (x right, y down, z forward). LiDAR: x right, y forward, z up.
 /**:
